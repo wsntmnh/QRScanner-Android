@@ -208,13 +208,17 @@ class Settings(context: Context) {
         set(v) = prefs.edit().putBoolean("show_location_in_watermark", v).apply()
     var customLocationText: String get() = prefs.getString("custom_location_text", "") ?: ""
         set(v) = prefs.edit().putString("custom_location_text", v).apply()
+    /** 手写签名：透明底 PNG 的 base64（白色笔画，水印绘制时按水印颜色染色）；随备份一起导出/导入 */
+    var signaturePngBase64: String? get() = prefs.getString("watermark_signature_png", null)
+        set(v) { val e = prefs.edit(); if (v == null) e.remove("watermark_signature_png") else e.putString("watermark_signature_png", v); e.apply() }
     var favoritePlaces: List<String>
         get() = (prefs.getString("favorite_place_ids", "") ?: "").split("\n").filter { it.isNotEmpty() }
         set(v) = prefs.edit().putString("favorite_place_ids", v.joinToString("\n")).apply()
 
     val backupKeys = listOf("auto_save_photo_enabled","photo_quality_preset","watermark_font_size",
         "show_location_in_watermark","custom_location_text","watermark_color_key","watermark_font_scale",
-        "watermark_custom_color_hex","recognize_any_code","scan_glass_transparency","flash_mode","manual_photo_vin_enabled")
+        "watermark_custom_color_hex","recognize_any_code","scan_glass_transparency","flash_mode","manual_photo_vin_enabled",
+        "watermark_signature_png")
     fun exportForBackup(): Map<String,String> {
         val out = mutableMapOf<String,String>()
         for (k in backupKeys) {
