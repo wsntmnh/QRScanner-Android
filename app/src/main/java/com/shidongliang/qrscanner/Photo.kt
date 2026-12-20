@@ -5,12 +5,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.BitmapFactory
 import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
-import android.util.Base64
 import android.graphics.Typeface
 import android.location.Address
 import android.location.Geocoder
@@ -97,22 +93,17 @@ object PhotoUtil {
         }
     }
 
-    // 手写签名解码缓存：base64 没变就不重复解码
-    private var signatureCacheKey: String? = null
-    private var signatureCacheBitmap: Bitmap? = null
-    fun signatureBitmap(settings: Settings): Bitmap? {
-        val b64 = settings.signaturePngBase64
-        if (b64.isNullOrEmpty()) { signatureCacheKey = null; signatureCacheBitmap = null; return null }
-        if (b64 == signatureCacheKey) return signatureCacheBitmap
-        val bmp = try {
-            val bytes = Base64.decode(b64, Base64.NO_WRAP)
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        } catch (e: Exception) { null }
-        signatureCacheKey = b64; signatureCacheBitmap = bmp
-        return bmp
-    }
+    /** 签名可选字体：显示名 to 安卓字体族名（中文字形多由系统字体回退，cursive/serif 在部分机型有区别） */
+    val signatureFonts = listOf(
+        "默认" to "sans-serif",
+        "宋体" to "serif",
+        "手写体" to "cursive",
+        "等宽" to "monospace",
+        "细体" to "sans-serif-light",
+        "窄体" to "sans-serif-condensed"
+    )
 
-    /** 水印：左下半透明黑底（alpha 0.45）+ 时间/方向/内容/位置/型号/手写签名，与 iOS 排版一致 */
+    /** 水印：左下半透明黑底（alpha 0.45）+ 时间/方向/内容/位置，与 iOS 排版一致 */
     fun watermarked(image: Bitmap, content: String?, direction: String?, settings: Settings, locationText: String?): Bitmap {
         val result = image.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(result)
@@ -137,18 +128,10 @@ object PhotoUtil {
         if (!direction.isNullOrBlank()) lines.add(direction to directionPaint)
         if (!content.isNullOrEmpty()) lines.add(trunc(content) to contentPaint)
         if (settings.showLocationInWatermark && !locationText.isNullOrEmpty()) lines.add(trunc(locationText) to locationPaint)
-        if (deviceModel.isNotEmpty()) lines.add(trunc("型号：$deviceModel") to contentPaint)
+        // 手机型号与签名文字不在主水印框里，单独放照片右下角（见下方）
         val padding = 12f * textScale
         val spacing = 4f * textScale
         val maxWidth = image.width - 40f * layoutScale
-        // 手写签名行：型号行下方，高度约 2.4 倍内容行高，宽度按比例、不超过水印最大宽
-        val signature = signatureBitmap(settings)
-        var sigW = 0f; var sigH = 0f
-        if (signature != null && signature.width > 0 && signature.height > 0) {
-            sigH = contentBase * 2.4f * textScale
-            sigW = signature.width * sigH / signature.height
-            if (sigW > maxWidth) { sigH *= maxWidth / sigW; sigW = maxWidth }
-        }
         var boxW = 0f; var boxH = padding * 2
         for ((text, p) in lines) {
             var t = text
@@ -156,7 +139,6 @@ object PhotoUtil {
             boxW = max(boxW, p.measureText(t))
             boxH += p.fontMetrics.let { it.descent - it.ascent } + spacing
         }
-        if (sigH > 0f) { boxW = max(boxW, sigW); boxH += sigH + spacing }
         boxH -= spacing
         boxW += padding * 2
         val x = 16f * layoutScale
@@ -171,13 +153,45 @@ object PhotoUtil {
             canvas.drawText(t, x + padding, drawY, p)
             drawY += p.fontMetrics.descent + spacing
         }
-        if (signature != null && sigH > 0f) {
-            // 签名图是白色笔画透明底，按水印文字颜色染色后绘制
-            val sigPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
+        // 右下角单独一框：手机型号文字 + 签名文字（所选字体），右对齐，半透明底与主水印一致
+        val modelText = if (deviceModel.isNotEmpty()) trunc("型号：$deviceModel") else null
+        val sigText = settings.signatureText.trim().takeIf { it.isNotEmpty() }?.let { trunc(it) }
+        val sigPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            textSize = contentBase * 1.6f * textScale
+            typeface = try { Typeface.create(settings.signatureFont, Typeface.NORMAL) }
+                catch (e: Exception) { Typeface.DEFAULT }
+        }
+        if (modelText != null || sigText != null) {
+            var model = modelText ?: ""
+            while (model.isNotEmpty() && contentPaint.measureText(model) > maxWidth && model.length > 4)
+                model = model.dropLast(1)
+            var sig = sigText ?: ""
+            while (sig.isNotEmpty() && sigPaint.measureText(sig) > maxWidth && sig.length > 2)
+                sig = sig.dropLast(1)
+            val modelW = if (model.isEmpty()) 0f else contentPaint.measureText(model)
+            val modelH = if (model.isEmpty()) 0f
+                else contentPaint.fontMetrics.let { it.descent - it.ascent }
+            val sigW = if (sig.isEmpty()) 0f else sigPaint.measureText(sig)
+            val sigH = if (sig.isEmpty()) 0f
+                else sigPaint.fontMetrics.let { it.descent - it.ascent }
+            val rBoxW = max(modelW, sigW) + padding * 2
+            var rBoxH = padding * 2 + modelH + sigH
+            if (modelH > 0f && sigH > 0f) rBoxH += spacing
+            val rx = image.width - 16f * layoutScale - rBoxW
+            val ry = image.height - 30f * layoutScale - rBoxH
+            canvas.drawRoundRect(RectF(rx, ry, rx + rBoxW, ry + rBoxH),
+                10f * textScale, 10f * textScale, bg)
+            var rDrawY = ry + padding
+            if (model.isNotEmpty()) {
+                rDrawY += -contentPaint.fontMetrics.ascent
+                canvas.drawText(model, rx + rBoxW - padding - modelW, rDrawY, contentPaint)
+                rDrawY += contentPaint.fontMetrics.descent + spacing
             }
-            canvas.drawBitmap(signature, null,
-                RectF(x + padding, drawY, x + padding + sigW, drawY + sigH), sigPaint)
+            if (sig.isNotEmpty()) {
+                rDrawY += -sigPaint.fontMetrics.ascent
+                canvas.drawText(sig, rx + rBoxW - padding - sigW, rDrawY, sigPaint)
+            }
         }
         return result
     }
