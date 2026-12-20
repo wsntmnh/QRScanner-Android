@@ -38,6 +38,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
@@ -57,10 +58,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -1192,6 +1197,90 @@ fun TodayScreen(records: List<ScanRecord>, brands: Map<String,String>, onBack: (
     }
 }
 
+/** 手写签名画板：白底黑字书写，保存时渲染为透明底白色笔画 PNG（base64），水印绘制时染色 */
+@Composable
+fun SignaturePadDialog(onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    val context = LocalContext.current
+    val strokes = remember { mutableStateListOf<List<Offset>>() }
+    var current by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    var padSize by remember { mutableStateOf(IntSize.Zero) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("手写签名") },
+        text = {
+            Column {
+                Canvas(Modifier.fillMaxWidth().height(200.dp)
+                    .clip(RoundedCornerShape(8.dp)).background(Color.White)
+                    .onSizeChanged { padSize = it }
+                    .pointerInput(Unit) {
+                        detectDragGestures(
+                            onDragStart = { current = listOf(it) },
+                            onDrag = { change, _ -> change.consume(); current = current + change.position },
+                            onDragEnd = { if (current.isNotEmpty()) strokes.add(current); current = emptyList() },
+                            onDragCancel = { current = emptyList() })
+                    }) {
+                    fun drawStroke(points: List<Offset>) {
+                        if (points.size == 1) drawCircle(Color.Black, 3f, points[0])
+                        for (i in 1 until points.size)
+                            drawLine(Color.Black, points[i - 1], points[i], strokeWidth = 5f, cap = StrokeCap.Round)
+                    }
+                    strokes.forEach { drawStroke(it) }
+                    drawStroke(current)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("在白框里用手指签名，保存后加到照片水印里。",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val b64 = renderSignaturePng(strokes, padSize)
+                if (b64 == null) context.toast("先写签名再保存") else onSave(b64)
+            }) { Text("保存签名") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { strokes.clear(); current = emptyList() }) { Text("清除") }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        })
+}
+
+/** 笔画渲染成裁剪过的透明底 PNG（白色笔画），返回 base64；没笔画返回 null */
+fun renderSignaturePng(strokes: List<List<Offset>>, padSize: IntSize): String? {
+    val points = strokes.flatten()
+    if (points.isEmpty() || padSize.width <= 0 || padSize.height <= 0) return null
+    val scale = 2f // 2 倍渲染，水印放大不糊
+    val pad = 12f
+    val minX = points.minOf { it.x } - pad; val maxX = points.maxOf { it.x } + pad
+    val minY = points.minOf { it.y } - pad; val maxY = points.maxOf { it.y } + pad
+    val w = ((maxX - minX) * scale).toInt().coerceAtLeast(1)
+    val h = ((maxY - minY) * scale).toInt().coerceAtLeast(1)
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bmp)
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        style = android.graphics.Paint.Style.STROKE
+        strokeWidth = 5f * scale
+        strokeCap = android.graphics.Paint.Cap.ROUND
+        strokeJoin = android.graphics.Paint.Join.ROUND
+    }
+    for (stroke in strokes) {
+        if (stroke.size == 1) {
+            canvas.drawCircle((stroke[0].x - minX) * scale, (stroke[0].y - minY) * scale, 2.5f * scale,
+                android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.WHITE })
+            continue
+        }
+        val path = android.graphics.Path()
+        path.moveTo((stroke[0].x - minX) * scale, (stroke[0].y - minY) * scale)
+        for (i in 1 until stroke.size) path.lineTo((stroke[i].x - minX) * scale, (stroke[i].y - minY) * scale)
+        canvas.drawPath(path, paint)
+    }
+    val out = java.io.ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+    return android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onOpenHistory: () -> Unit,
@@ -1283,6 +1372,13 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                                         }
                                         Text("2026-11-22 10:30:00", color = c, fontSize = (timeSize * scale).sp, fontWeight = FontWeight.Bold)
                                         Text("LSJEM4095TK077874", color = c, fontSize = (contentSize * scale).sp)
+                                        PhotoUtil.signatureBitmap(settings)?.let { sig ->
+                                            Image(sig.asImageBitmap(), "手写签名",
+                                                colorFilter = ColorFilter.tint(c),
+                                                contentScale = ContentScale.FillHeight,
+                                                modifier = Modifier.height((contentSize * 2.4f * scale).dp)
+                                                    .widthIn(max = 220.dp))
+                                        }
                                     }
                                 }
                             }
@@ -1343,6 +1439,40 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                             Button(onClick = onOpenLocationPicker, modifier = Modifier.fillMaxWidth()) { Text("选择位置") }
                             Text("水印在保存照片时绘制，不影响原始识别结果。",
                                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(16.dp))
+                            Text("手写签名", fontWeight = FontWeight.SemiBold)
+                            val signature = PhotoUtil.signatureBitmap(settings)
+                            if (signature != null) {
+                                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                    .background(Color.Black.copy(alpha = 0.45f)).padding(10.dp)) {
+                                    Image(signature.asImageBitmap(), "当前签名",
+                                        colorFilter = ColorFilter.tint(Color(PhotoUtil.watermarkColor(settings))),
+                                        contentScale = ContentScale.FillHeight,
+                                        modifier = Modifier.height(44.dp).widthIn(max = 260.dp))
+                                }
+                                Spacer(Modifier.height(8.dp))
+                            }
+                            var showSignaturePad by remember { mutableStateOf(false) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { showSignaturePad = true }) {
+                                    Text(if (signature == null) "手写签名" else "重新签名")
+                                }
+                                if (signature != null) {
+                                    OutlinedButton(onClick = {
+                                        settings.signaturePngBase64 = null; refresh(); context.toast("签名已删除")
+                                    }) { Text("删除签名") }
+                                }
+                            }
+                            Text("签名画在水印型号行下方，颜色跟随水印文字颜色；没签名时水印不变。签名随加密备份一起保存。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (showSignaturePad) {
+                                SignaturePadDialog(
+                                    onDismiss = { showSignaturePad = false },
+                                    onSave = { b64 ->
+                                        settings.signaturePngBase64 = b64
+                                        showSignaturePad = false; refresh(); context.toast("签名已保存")
+                                    })
+                            }
                         }
                         "数据" -> {
                             ListItem(headlineContent = { Text("历史记录") },
@@ -1356,13 +1486,13 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                         }
                         "关于" -> {
                             Text("车架号识别", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                            Text("安卓版 1.0.2（功能对照 iOS 2.10.16）", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("安卓版 1.0.3（功能对照 iOS 2.10.16）", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.height(16.dp))
                             Text("功能", fontWeight = FontWeight.SemiBold)
                             for (line in listOf(
                                 "扫码识别：二维码、条形码、车架号钢印三通道识别",
                                 "出入台账：入库、出库、移库、电检、维护方向管理",
-                                "拍照水印：照片自动叠加时间、车架号、位置与手机型号水印",
+                                "拍照水印：照片自动叠加时间、车架号、位置、手机型号与手写签名水印",
                                 "历史记录：搜索、筛选，导出 TXT / CSV / JSON",
                                 "备份恢复：加密备份文件，与 iOS 版互通",
                                 "品牌前缀：按车架号前缀对照品牌"
