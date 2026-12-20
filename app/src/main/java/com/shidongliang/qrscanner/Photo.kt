@@ -28,6 +28,17 @@ import kotlin.math.max
 import kotlin.math.min
 
 object PhotoUtil {
+    /** 手机型号：厂商 + 型号拼可读名（型号已含厂商名时不重复，如 HUAWEI / Mate 60、Xiaomi 14） */
+    val deviceModel: String by lazy {
+        val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+        val model = Build.MODEL?.trim().orEmpty()
+        when {
+            model.isEmpty() -> manufacturer
+            manufacturer.isEmpty() || model.startsWith(manufacturer, ignoreCase = true) -> model
+            else -> "$manufacturer $model"
+        }.replaceFirstChar { it.uppercase() }
+    }
+
     fun qualityParams(quality: String): Pair<Int, Int> = when (quality) { // maxSide, jpegQuality
         "低" -> 1280 to 60
         "中" -> 1920 to 78
@@ -107,6 +118,7 @@ object PhotoUtil {
         if (!direction.isNullOrBlank()) lines.add(direction to directionPaint)
         if (!content.isNullOrEmpty()) lines.add(trunc(content) to contentPaint)
         if (settings.showLocationInWatermark && !locationText.isNullOrEmpty()) lines.add(trunc(locationText) to locationPaint)
+        if (deviceModel.isNotEmpty()) lines.add(trunc("型号：$deviceModel") to contentPaint)
         val padding = 12f * textScale
         val spacing = 4f * textScale
         val maxWidth = image.width - 40f * layoutScale
