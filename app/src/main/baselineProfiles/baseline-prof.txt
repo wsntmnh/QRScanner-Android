@@ -1,0 +1,7 @@
+Lcom/shidongliang/qrscanner/MainActivity;
+Lcom/shidongliang/qrscanner/MainActivityKt;
+Lcom/shidongliang/qrscanner/CoreKt;
+Lcom/shidongliang/qrscanner/Settings;
+Lcom/shidongliang/qrscanner/RecordStore;
+Lcom/shidongliang/qrscanner/CameraHolder;
+Lcom/shidongliang/qrscanner/PhotoKt;
