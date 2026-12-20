@@ -1342,19 +1342,20 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                         }
                         "关于" -> {
                             Text("车架号识别", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                            Text("安卓版 1.0.0（功能对照 iOS 2.10.16）", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("安卓版 1.0.2（功能对照 iOS 2.10.16）", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.height(16.dp))
                             Text("功能", fontWeight = FontWeight.SemiBold)
                             for (line in listOf(
                                 "扫码识别：二维码、条形码、车架号钢印三通道识别",
                                 "出入台账：入库、出库、移库、电检、维护方向管理",
-                                "拍照水印：照片自动叠加时间、车架号与位置水印",
+                                "拍照水印：照片自动叠加时间、车架号、位置与手机型号水印",
                                 "历史记录：搜索、筛选，导出 TXT / CSV / JSON",
                                 "备份恢复：加密备份文件，与 iOS 版互通",
                                 "品牌前缀：按车架号前缀对照品牌"
                             )) Text("• $line", Modifier.padding(vertical = 2.dp))
                             Spacer(Modifier.height(16.dp))
                             Text("关于", fontWeight = FontWeight.SemiBold)
+                            Text("本机型号：${PhotoUtil.deviceModel}")
                             Text("作者：史冬亮")
                             Text("邮箱：36882323@qq.com")
                         }
