@@ -70,3 +70,8 @@ BackupCrypto / BackupFile / QRScannerApp 等），逐项对照如下。
 - 定位精度、Geocoder 在国内网络下的地址解析可用性（部分机型无 Google 服务时 Geocoder 可能返回空，此时水印位置可用手动锁定，GPS EXIF 不受影响）
 - 照片保存到相册的可见性、EXIF GPS 在相册详情中的显示
 - 与 iOS 版 .qrbackup 互导入（格式已按源码对齐并做加解密自测，真机互导待确认）
+
+## 1.0.2 审计与优化（2026-12-20）
+- 识别：分析分辨率 1280x720、条码零拷贝帧 + enableAllPotentialBarcodes、取景框中心过滤、OCR 逐行/逐词/拼接、相册增强图（去色拉对比）+采样解码、识别范围过滤补齐相册与记录内容、不完整提示节流、暂停清两帧状态。
+- 启动/体积：release R8 压缩+资源收缩、只打 arm64-v8a/armeabi-v7a、Baseline Profile、定位权限延后、ML Kit 客户端共享、离开扫码页解绑相机。APK 83.6MB → 31.9MB。
+- 水印新增手机型号行（Build.MANUFACTURER + Build.MODEL），关于页显示本机型号。
