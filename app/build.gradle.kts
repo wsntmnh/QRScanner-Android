@@ -10,13 +10,20 @@ android {
         applicationId = "com.shidongliang.qrscanner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
     }
     buildTypes {
-        release { isMinifyEnabled = false }
+        // 正式包开 R8 压缩混淆 + 资源收缩：dex 体积与冷启动类加载大幅下降
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
         debug { }
     }
+    // 只打真机架构，去掉 x86/x86_64 模拟器原生库（约省 35MB）
+    ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
@@ -40,4 +47,5 @@ dependencies {
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 }
