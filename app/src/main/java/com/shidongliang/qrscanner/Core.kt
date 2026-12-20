@@ -14,7 +14,6 @@ import java.security.KeyStore
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Locale
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -24,6 +23,10 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 val DIRECTIONS = listOf("入库", "出库", "移库", "电检", "维护")
+// 线程安全的时间格式化（列表每行都用，避免反复创建 SimpleDateFormat）
+val TIME_FORMATTER: java.time.format.DateTimeFormatter =
+    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+        .withZone(java.time.ZoneId.systemDefault())
 const val APPLE_EPOCH_MS = 978307200000L // 2001-01-01, Swift JSONEncoder Date default
 
 data class ScanRecord(
@@ -34,13 +37,16 @@ data class ScanRecord(
     val symbology: String = "未知",
     val direction: String? = null
 ) {
-    val formattedTime: String get() = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(timestamp))
+    val formattedTime: String get() = TIME_FORMATTER.format(java.time.Instant.ofEpochMilli(timestamp))
     val typeName: String get() = when {
         symbology.contains("车架号") -> "车架号"
-        symbology in listOf("EAN-8","EAN-13","UPC-E","Code 39","Code 93","Code 128","Interleaved 2 of 5","ITF14","GS1 DataBar","GS1 DataBar Limited","GS1 DataBar Expanded") -> "条形码"
+        symbology in BARCODE_SYMBOLOGIES -> "条形码"
         else -> "二维码"
     }
 }
+
+val BARCODE_SYMBOLOGIES = setOf("EAN-8","EAN-13","UPC-E","Code 39","Code 93","Code 128",
+    "Interleaved 2 of 5","ITF14","GS1 DataBar","GS1 DataBar Limited","GS1 DataBar Expanded")
 
 object Vin {
     private val allowed = "ABCDEFGHJKLMNPRSTUVWXYZ0123456789".toSet()
