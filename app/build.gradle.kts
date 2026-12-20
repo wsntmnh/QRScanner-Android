@@ -12,6 +12,8 @@ android {
         targetSdk = 34
         versionCode = 3
         versionName = "1.0.2"
+        // 只打真机架构，去掉 x86/x86_64 模拟器原生库（约省 35MB）
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     buildTypes {
         // 正式包开 R8 压缩混淆 + 资源收缩：dex 体积与冷启动类加载大幅下降
@@ -22,8 +24,6 @@ android {
         }
         debug { }
     }
-    // 只打真机架构，去掉 x86/x86_64 模拟器原生库（约省 35MB）
-    ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
