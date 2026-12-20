@@ -179,7 +179,6 @@ fun App() {
     val records = remember { mutableStateListOf<ScanRecord>() }
     var brands by remember { mutableStateOf<Map<String,String>>(emptyMap()) }
     var screen by remember { mutableStateOf(Screen.Scan) }
-    var splash by remember { mutableStateOf(true) }
     var settingsTick by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(Unit) {
@@ -187,7 +186,6 @@ fun App() {
             val loaded = store.allRecords(); val b = store.brandMap()
             withContext(Dispatchers.Main) { records.clear(); records.addAll(loaded); brands = b }
         }
-        delay(900); splash = false
     }
     // 定位从进入 App 就开始（照片 GPS 不依赖水印位置开关），与 iOS 2.10.16 一致
     val locationPermission = rememberLauncherForActivityResult(
@@ -215,18 +213,6 @@ fun App() {
         val idx = records.indexOfFirst { it.id == id }
         if (idx >= 0) records[idx] = records[idx].copy(direction = direction)
         scope.launch(Dispatchers.IO) { store.updateDirection(id, direction) }
-    }
-
-    if (splash) {
-        Box(Modifier.fillMaxSize().background(Color(0xFF0B3D1A)), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Filled.QrCodeScanner, null, tint = Color.White, modifier = Modifier.size(72.dp))
-                Spacer(Modifier.height(16.dp))
-                Text("扫码识别", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-                Text("VIN · 二维码识别", color = Color(0xFFC8E6C9), fontSize = 15.sp)
-            }
-        }
-        return
     }
 
     when (screen) {
