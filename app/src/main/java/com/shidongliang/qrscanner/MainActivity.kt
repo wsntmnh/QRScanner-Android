@@ -32,7 +32,6 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
-import androidx.camera.core.toBitmap
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -747,6 +746,21 @@ fun imageProxyToBitmap(image: ImageProxy): Bitmap? = try {
     bitmap
 } catch (e: Exception) { null }
 
+/** YUV_420_888 帧转 Bitmap（仅条码未命中、需要 OCR 时才做） */
+fun yuvProxyToBitmap(image: ImageProxy): Bitmap? {
+    val yPlane = image.planes[0]; val uPlane = image.planes[1]; val vPlane = image.planes[2]
+    val ySize = yPlane.buffer.remaining(); val uSize = uPlane.buffer.remaining(); val vSize = vPlane.buffer.remaining()
+    val nv21 = ByteArray(ySize + uSize + vSize)
+    yPlane.buffer.get(nv21, 0, ySize)
+    vPlane.buffer.get(nv21, ySize, vSize)
+    uPlane.buffer.get(nv21, ySize + vSize, uSize)
+    val yuv = android.graphics.YuvImage(nv21, android.graphics.ImageFormat.NV21, image.width, image.height, null)
+    val out = java.io.ByteArrayOutputStream()
+    yuv.compressToJpeg(android.graphics.Rect(0, 0, image.width, image.height), 90, out)
+    val bytes = out.toByteArray()
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+}
+
 fun scaleBitmap(bitmap: Bitmap, maxDimension: Int): Bitmap {
     val longest = max(bitmap.width, bitmap.height)
     if (longest <= maxDimension) return bitmap
@@ -948,7 +962,7 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                             mainHandler.post { barcodeCallback.value(best.rawValue!!, best.format) }
                         } else {
                             // 条码没认到才转 Bitmap 裁取景框跑 OCR（钢印通道）
-                            val bitmap = try { proxy.toBitmap() } catch (e: Exception) { null }
+                            val bitmap = try { yuvProxyToBitmap(proxy) } catch (e: Exception) { null }
                             proxy.close()
                             if (bitmap == null) { busy = false; return@addOnSuccessListener }
                             val rotated = rotateBitmap(bitmap, rotation.toFloat())
