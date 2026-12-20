@@ -32,7 +32,6 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
-import androidx.camera.core.toBitmap
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -865,7 +864,11 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                 val now = System.currentTimeMillis()
                 if (pausedState.value || busy || now - lastRun < 350) { proxy.close(); return@setAnalyzer }
                 lastRun = now; busy = true
-                val bitmap = try { proxy.toBitmap() } catch (e: Exception) { null }
+                val bitmap = try {
+                    val plane = proxy.planes[0]
+                    val bmp = Bitmap.createBitmap(proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
+                    plane.buffer.rewind(); bmp.copyPixelsFromBuffer(plane.buffer); bmp
+                } catch (e: Exception) { null }
                 val rotation = proxy.imageInfo.rotationDegrees
                 proxy.close()
                 if (bitmap == null) { busy = false; return@setAnalyzer }
@@ -966,7 +969,7 @@ fun RecordRow(record: ScanRecord, brand: String?, onCopy: () -> Unit, onDelete: 
     Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).clickable { onCopy() }) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(when (record.typeName) {
-                "车架号" -> Icons.Filled.Pin; "条形码" -> Icons.Filled.Barcode; else -> Icons.Filled.QrCode
+                "车架号" -> Icons.Filled.Pin; "条形码" -> Icons.Filled.QrCodeScanner; else -> Icons.Filled.QrCode
             }, null, tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
