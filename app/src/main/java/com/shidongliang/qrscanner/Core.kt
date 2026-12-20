@@ -282,8 +282,9 @@ object BackupPasswordStore {
         context.getSharedPreferences("secure", Context.MODE_PRIVATE).edit().putString("backup_password", stored).apply(); true
     } catch (e: Exception) { false }
     fun load(context: Context): String? = try {
-        val stored = context.getSharedPreferences("secure", Context.MODE_PRIVATE).getString("backup_password", null) ?: return null
-        val parts = stored.split(":"); if (parts.size != 2) return null
+        val stored = context.getSharedPreferences("secure", Context.MODE_PRIVATE).getString("backup_password", null)
+        val parts = stored?.split(":") ?: emptyList()
+        if (parts.size != 2) throw IllegalStateException("no password")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
         String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
