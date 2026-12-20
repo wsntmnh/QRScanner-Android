@@ -1,0 +1,1730 @@
+package com.shidongliang.qrscanner
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.hardware.camera2.CaptureRequest
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.Uri
+import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.toBitmap
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { MaterialTheme { App() } }
+    }
+}
+
+enum class Screen { Scan, History, Today, Settings, Data, LocationPicker }
+
+class CameraHolder {
+    var camera: Camera? = null
+    var imageCapture: ImageCapture? = null
+    var previewView: PreviewView? = null
+    var maxZoom: Float = 1f
+    var minZoom: Float = 1f
+    fun setZoom(ratio: Float) {
+        val z = ratio.coerceIn(minZoom, maxZoom)
+        camera?.cameraControl?.setZoomRatio(z)
+    }
+    fun setTorch(on: Boolean) { camera?.cameraControl?.enableTorch(on) }
+    fun tapFocus(x: Float, y: Float) {
+        val pv = previewView ?: return
+        val point = pv.meteringPointFactory.createPoint(x, y)
+        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            .setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS).build()
+        camera?.cameraControl?.startFocusAndMetering(action)
+    }
+    fun setManualFocus(enabled: Boolean, position: Float) {
+        val cam = camera ?: return
+        try {
+            val control = Camera2CameraControl.from(cam.cameraControl)
+            val builder = CaptureRequestOptions.Builder()
+            if (enabled) {
+                builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                // position 0=近 1=远；LENS_FOCUS_DISTANCE 单位屈光度，近大远小
+                builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, (1f - position) * 10f)
+            } else {
+                builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            }
+            control.captureRequestOptions = builder.build()
+        } catch (e: Exception) { }
+    }
+}
+
+fun Context.toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+fun Context.copyText(text: String) {
+    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText("车架号", text))
+}
+fun Context.clipboardText(): String? {
+    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    return cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+}
+fun Context.vibrateSuccess() {
+    try {
+        val vib = if (android.os.Build.VERSION.SDK_INT >= 31)
+            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+        else @Suppress("DEPRECATION") getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        vib.vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
+    } catch (e: Exception) { }
+}
+fun barcodeName(format: Int): String = when (format) {
+    Barcode.FORMAT_QR_CODE -> "QR Code"
+    Barcode.FORMAT_AZTEC -> "Aztec"
+    Barcode.FORMAT_PDF417 -> "PDF417"
+    Barcode.FORMAT_DATA_MATRIX -> "Data Matrix"
+    Barcode.FORMAT_EAN_8 -> "EAN-8"
+    Barcode.FORMAT_EAN_13 -> "EAN-13"
+    Barcode.FORMAT_UPC_E -> "UPC-E"
+    Barcode.FORMAT_CODE_39 -> "Code 39"
+    Barcode.FORMAT_CODE_93 -> "Code 93"
+    Barcode.FORMAT_CODE_128 -> "Code 128"
+    Barcode.FORMAT_ITF -> "Interleaved 2 of 5"
+    Barcode.FORMAT_CODABAR -> "Codabar"
+    Barcode.FORMAT_UPC_A -> "UPC-A"
+    else -> "条形码"
+}
+fun isOneDimensional(format: Int) = format !in listOf(Barcode.FORMAT_QR_CODE, Barcode.FORMAT_AZTEC,
+    Barcode.FORMAT_PDF417, Barcode.FORMAT_DATA_MATRIX)
+
+@Composable
+fun App() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val store = remember { RecordStore(context) }
+    val settings = remember { Settings(context) }
+    val locationHelper = remember { LocationHelper(context) }
+    val records = remember { mutableStateListOf<ScanRecord>() }
+    var brands by remember { mutableStateOf<Map<String,String>>(emptyMap()) }
+    var screen by remember { mutableStateOf(Screen.Scan) }
+    var splash by remember { mutableStateOf(true) }
+    var settingsTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            val loaded = store.allRecords(); val b = store.brandMap()
+            withContext(Dispatchers.Main) { records.clear(); records.addAll(loaded); brands = b }
+        }
+        delay(900); splash = false
+    }
+    // 定位从进入 App 就开始（照片 GPS 不依赖水印位置开关），与 iOS 2.10.16 一致
+    val locationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        if (result.values.any { it }) locationHelper.start()
+    }
+    LaunchedEffect(Unit) {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (granted) locationHelper.start()
+        else locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+    }
+
+    fun reloadBrands() { scope.launch(Dispatchers.IO) { val b = store.brandMap(); withContext(Dispatchers.Main) { brands = b } } }
+    fun addRecord(content: String, source: String, symbology: String, direction: String? = null): String {
+        val r = ScanRecord(content = content, source = source, symbology = symbology, direction = direction)
+        records.add(0, r)
+        scope.launch(Dispatchers.IO) { store.insert(r) }
+        return r.id
+    }
+    fun removeRecord(id: String) {
+        records.removeAll { it.id == id }
+        scope.launch(Dispatchers.IO) { store.delete(id) }
+    }
+    fun updateDirection(id: String, direction: String?) {
+        val idx = records.indexOfFirst { it.id == id }
+        if (idx >= 0) records[idx] = records[idx].copy(direction = direction)
+        scope.launch(Dispatchers.IO) { store.updateDirection(id, direction) }
+    }
+
+    if (splash) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF0B3D1A)), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(Icons.Filled.QrCodeScanner, null, tint = Color.White, modifier = Modifier.size(72.dp))
+                Spacer(Modifier.height(16.dp))
+                Text("扫码识别", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                Text("VIN · 二维码识别", color = Color(0xFFC8E6C9), fontSize = 15.sp)
+            }
+        }
+        return
+    }
+
+    when (screen) {
+        Screen.Scan -> ScanScreen(
+            records = records, settings = settings, locationHelper = locationHelper,
+            settingsTick = settingsTick,
+            onAddRecord = ::addRecord, onRemoveRecord = ::removeRecord, onUpdateDirection = ::updateDirection,
+            onOpenToday = { screen = Screen.Today },
+            onOpenSettings = { screen = Screen.Settings },
+            onOpenHistory = { screen = Screen.History }
+        )
+        Screen.History -> HistoryScreen(records, brands,
+            onBack = { screen = Screen.Scan },
+            onDelete = ::removeRecord,
+            onClearAll = { records.clear(); scope.launch(Dispatchers.IO) { store.deleteAll() } },
+            onOpenData = { screen = Screen.Data })
+        Screen.Today -> TodayScreen(records, brands, onBack = { screen = Screen.Scan }, onDelete = ::removeRecord)
+        Screen.Settings -> SettingsScreen(settings, records.size,
+            onBack = { settingsTick++; screen = Screen.Scan },
+            onOpenHistory = { screen = Screen.History },
+            onOpenData = { screen = Screen.Data },
+            onOpenLocationPicker = { screen = Screen.LocationPicker },
+            locationHelper = locationHelper)
+        Screen.Data -> DataScreen(records, brands, store, settings,
+            onBack = { screen = Screen.Settings },
+            onBrandsChanged = { brands = it; scope.launch(Dispatchers.IO) { store.saveBrandMap(it) } },
+            onImported = { imported, newBrands ->
+                // 去重合并：内容+方向相同视为重复
+                val seen = records.map { it.content + "|" + (it.direction ?: "") }.toMutableSet()
+                var added = 0
+                for (r in imported) {
+                    val key = r.content + "|" + (r.direction ?: "")
+                    if (seen.add(key)) { records.add(r); added++; scope.launch(Dispatchers.IO) { store.insert(r) } }
+                }
+                records.sortByDescending { it.timestamp }
+                val mergedBrands = brands.toMutableMap(); var brandAdded = 0
+                for ((k, v) in newBrands) if (k !in mergedBrands) { mergedBrands[k] = v; brandAdded++ }
+                if (brandAdded > 0) { brands = mergedBrands; scope.launch(Dispatchers.IO) { store.saveBrandMap(mergedBrands) } }
+                settingsTick++
+                Triple(added, brandAdded, imported.size)
+            })
+        Screen.LocationPicker -> LocationPickerScreen(settings, locationHelper,
+            onBack = { settingsTick++; screen = Screen.Settings })
+    }
+}
+
+@Composable
+fun ScanScreen(
+    records: List<ScanRecord>, settings: Settings, locationHelper: LocationHelper, settingsTick: Int,
+    onAddRecord: (String, String, String, String?) -> String,
+    onRemoveRecord: (String) -> Unit,
+    onUpdateDirection: (String, String?) -> Unit,
+    onOpenToday: () -> Unit, onOpenSettings: () -> Unit, onOpenHistory: () -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val holder = remember { CameraHolder() }
+    var hasCameraPermission by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { hasCameraPermission = it }
+    LaunchedEffect(Unit) { if (!hasCameraPermission) cameraPermission.launch(Manifest.permission.CAMERA) }
+
+    var torchOn by remember { mutableStateOf(false) }
+    var flashMode by remember(settingsTick) { mutableStateOf(settings.flashMode) }
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var manualFocus by remember { mutableStateOf(false) }
+    var focusPosition by remember { mutableFloatStateOf(0.5f) }
+    var scanningPaused by remember { mutableStateOf(false) }
+    var successText by remember { mutableStateOf<String?>(null) }
+    var scanFlash by remember { mutableStateOf(false) }
+    var capturing by remember { mutableStateOf(false) }
+
+    // 待选方向状态
+    var pendingRecordId by remember { mutableStateOf<String?>(null) }
+    var pendingText by remember { mutableStateOf<String?>(null) }
+    var showDirectionPicker by remember { mutableStateOf(false) }
+    var pendingRawPhoto by remember { mutableStateOf<Bitmap?>(null) }
+    var pendingPhoto by remember { mutableStateOf<Bitmap?>(null) }
+    var captureForThumbOnly by remember { mutableStateOf(false) }
+    var previewPhoto by remember { mutableStateOf<Bitmap?>(null) }
+    var previewRawPhoto by remember { mutableStateOf<Bitmap?>(null) }
+    var previewContent by remember { mutableStateOf<String?>(null) }
+    var previewDirection by remember { mutableStateOf<String?>(null) }
+    var isManualPhoto by remember { mutableStateOf(false) }
+    var showVinConfirm by remember { mutableStateOf<String?>(null) }
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+
+    val todayCount = remember(records.size) {
+        val start = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        records.count { it.timestamp >= start }
+    }
+
+    fun watermarkLocation(): String? =
+        settings.customLocationText.trim().ifEmpty { locationHelper.currentAddress ?: "" }.ifEmpty { null }
+
+    fun showPreview(bitmap: Bitmap, raw: Bitmap?, content: String?, direction: String?, manual: Boolean) {
+        previewPhoto = bitmap; previewRawPhoto = raw; previewContent = content
+        previewDirection = direction; isManualPhoto = manual; scanningPaused = true
+    }
+
+    fun confirmDirection(direction: String?) {
+        var duplicate = false
+        val id = pendingRecordId
+        if (id != null && direction != null) {
+            val vin = pendingText?.let { Vin.vinInText(it) } ?: ""
+            val dup = records.any { it.content == vin && it.direction == direction && it.id != id &&
+                System.currentTimeMillis() - it.timestamp < 300_000 }
+            if (dup) { onRemoveRecord(id); duplicate = true } else onUpdateDirection(id, direction)
+        }
+        if (duplicate) {
+            pendingPhoto = null; pendingRawPhoto = null
+            pendingText?.let { context.copyText(Vin.vinInText(it) ?: it) }
+            context.toast("该车架号 5 分钟内已记过${direction ?: ""}，未重复添加（已复制到剪贴板）")
+        }
+        val content = pendingText
+        showDirectionPicker = false; pendingRecordId = null; pendingText = null; captureForThumbOnly = false
+        val raw = pendingRawPhoto; val photo = pendingPhoto
+        pendingRawPhoto = null; pendingPhoto = null
+        if (!duplicate) {
+            if (raw != null && photo != null) {
+                val redone = PhotoUtil.watermarked(raw, content, direction, settings, watermarkLocation())
+                showPreview(redone, raw, content, direction, false)
+            } else if (photo != null) {
+                showPreview(photo, raw, content, direction, false)
+            } else scanningPaused = false
+        } else scanningPaused = false
+    }
+
+    fun cancelDirection() {
+        pendingRecordId?.let { onRemoveRecord(it) }
+        pendingRecordId = null; pendingText = null; pendingPhoto = null; pendingRawPhoto = null
+        showDirectionPicker = false; successText = null; scanningPaused = false
+    }
+
+    fun capturePhoto(content: String?, manual: Boolean) {
+        val capture = holder.imageCapture ?: run { context.toast("相机没有启动"); scanningPaused = false; return }
+        if (capturing) return
+        capturing = true
+        capture.flashMode = when (settings.flashMode) {
+            "开" -> ImageCapture.FLASH_MODE_ON
+            "关" -> ImageCapture.FLASH_MODE_OFF
+            else -> ImageCapture.FLASH_MODE_AUTO
+        }
+        capture.takePicture(ContextCompat.getMainExecutor(context), object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                capturing = false
+                scope.launch(Dispatchers.Default) {
+                    val bitmap = imageProxyToBitmap(image); image.close()
+                    if (bitmap == null) {
+                        withContext(Dispatchers.Main) { context.toast("拍照失败"); scanningPaused = false }
+                        return@launch
+                    }
+                    val processed = PhotoUtil.process(bitmap, settings.photoQuality)
+                    val watermarked = PhotoUtil.watermarked(processed, content, null, settings, watermarkLocation())
+                    withContext(Dispatchers.Main) {
+                        if (manual) {
+                            showPreview(watermarked, processed, content, null, true)
+                        } else if (captureForThumbOnly) {
+                            pendingPhoto = watermarked; pendingRawPhoto = processed
+                            // 方向选择已弹出，照片仅作缩略/预览候选
+                        } else {
+                            pendingPhoto = watermarked; pendingRawPhoto = processed
+                            showDirectionPicker = true
+                        }
+                    }
+                }
+            }
+            override fun onError(exception: ImageCaptureException) {
+                capturing = false
+                context.toast("拍照失败：${exception.message}")
+                if (manual) scanningPaused = false
+            }
+        })
+    }
+
+    fun finishScan(result: String, symbology: String, source: String) {
+        context.vibrateSuccess()
+        try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60).startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (e: Exception) { }
+        if (source == "相机") { scanFlash = true; scope.launch { delay(700); scanFlash = false } }
+        val recordId = onAddRecord(result, source, symbology, null)
+        context.copyText(result)
+        successText = result
+        if (source == "相册") {
+            scope.launch { delay(1500); successText = null; scanningPaused = false }
+            return
+        }
+        scanningPaused = true
+        pendingRecordId = recordId; pendingText = result
+        if (settings.autoSavePhoto) {
+            capturePhoto(result, manual = false)
+        } else {
+            captureForThumbOnly = true
+            showDirectionPicker = true
+            capturePhoto(result, manual = false)
+        }
+        scope.launch { delay(1500); successText = null }
+    }
+
+    fun handleScanResult(result: String, symbology: String, source: String = "相机") {
+        if (source == "相机" && pendingRecordId != null) return
+        val normalized = if (symbology.contains("车架号")) Vin.vinInText(result) ?: result
+            else Vin.vinString(result) ?: result
+        if (symbology.contains("车架号")) {
+            Vin.incompleteReason(normalized)?.let { context.toast(it); scanningPaused = false; return }
+        }
+        if (source == "相机" && records.any { it.content == normalized && System.currentTimeMillis() - it.timestamp < 5000 }) {
+            context.copyText(normalized); context.toast("刚记录过，未重复添加（已复制到剪贴板）"); return
+        }
+        if (source == "相册" && records.any { it.content == normalized && System.currentTimeMillis() - it.timestamp < 300_000 }) {
+            context.copyText(normalized); context.toast("该内容 5 分钟内已记过，未重复记录（已复制到剪贴板）"); return
+        }
+        finishScan(normalized, symbology, source)
+    }
+
+    // 相册识别
+    val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.Default) {
+            val bitmap = try {
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            } catch (e: Exception) { null }
+            if (bitmap == null) { withContext(Dispatchers.Main) { context.toast("图片读取失败") }; return@launch }
+            val scaled = scaleBitmap(bitmap, 1800)
+            recognizeInBitmap(scaled) { result, symbology ->
+                scope.launch(Dispatchers.Main) {
+                    if (result == null) context.toast("未识别到二维码 / 条形码 / 车架号")
+                    else handleScanResult(result, symbology ?: "未知", "相册")
+                }
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (hasCameraPermission) {
+            CameraPreview(holder, settings, scanningPaused || previewPhoto != null || showDirectionPicker,
+                onBarcode = { value, format ->
+                    if (!settings.recognizeAnyCode) {
+                        val vin = Vin.vinInText(value)
+                        if (vin == null || !vin.startsWith("L")) return@CameraPreview
+                    }
+                    handleScanResult(value, barcodeName(format))
+                },
+                onVinOcr = { vin ->
+                    if (!settings.recognizeAnyCode && !vin.startsWith("L")) return@CameraPreview
+                    handleScanResult(vin, "车架号·钢印OCR")
+                },
+                onZoomChanged = { zoom = it })
+            // 框外玻璃 + 取景框 + 扫描线
+            ScanOverlay(settings.scanGlassTransparency, scanFlash)
+            // 点按对焦 + 双指变焦
+            Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    holder.tapFocus(offset.x, offset.y); focusPoint = offset
+                    scope.launch { delay(800); focusPoint = null }
+                }
+            }.pointerInput(Unit) {
+                detectTransformGestures { _, _, gestureZoom, _ ->
+                    if (gestureZoom != 1f) {
+                        zoom = (zoom * gestureZoom).coerceIn(holder.minZoom, holder.maxZoom)
+                        holder.setZoom(zoom)
+                    }
+                }
+            })
+            focusPoint?.let { p ->
+                Canvas(Modifier.fillMaxSize()) {
+                    drawRect(Color.Yellow, topLeft = Offset(p.x - 40, p.y - 40), size = Size(80f, 80f), style = Stroke(3f))
+                }
+            }
+        } else {
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("相机没有启动", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text("请允许相机权限后重新初始化相机", color = Color.LightGray)
+                Spacer(Modifier.height(16.dp))
+                Button(onClick = { cameraPermission.launch(Manifest.permission.CAMERA) }) { Text("重新初始化相机") }
+            }
+        }
+
+        // 顶部：今日已扫 / 闪光灯 / 设置
+        Row(Modifier.fillMaxWidth().statusBarsPadding().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Surface(shape = RoundedCornerShape(50), color = Color.Black.copy(alpha = 0.45f),
+                modifier = Modifier.clickable { onOpenToday() }) {
+                Text("今日已扫 $todayCount", color = Color.White, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+            }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = {
+                flashMode = when (flashMode) { "自动" -> "开"; "开" -> "关"; else -> "自动" }
+                settings.flashMode = flashMode; context.toast("闪光灯：$flashMode")
+            }) {
+                Icon(when (flashMode) { "开" -> Icons.Filled.FlashOn; "关" -> Icons.Filled.FlashOff; else -> Icons.Filled.FlashAuto },
+                    "闪光灯", tint = if (flashMode == "自动") Color.White else Color.Yellow)
+            }
+            IconButton(onClick = onOpenSettings) { Icon(Icons.Filled.Settings, "设置", tint = Color.White) }
+        }
+
+        Column(Modifier.align(Alignment.TopCenter).padding(top = 110.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("将车架号放入框内", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text("支持二维码 / 条形码 / 钢印识别", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+        }
+
+        successText?.let {
+            Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFF1B5E20),
+                modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp)) {
+                Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("已复制到剪贴板", color = Color(0xFFC8E6C9), fontSize = 13.sp)
+                    Text(it, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        if (capturing) {
+            Surface(shape = RoundedCornerShape(12.dp), color = Color.Black.copy(alpha = 0.6f),
+                modifier = Modifier.align(Alignment.Center)) {
+                Text("正在拍照...", color = Color.White, modifier = Modifier.padding(16.dp))
+            }
+        }
+
+        // 底部控制
+        Column(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            if (manualFocus) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 32.dp)) {
+                    Text("近", color = Color.White)
+                    Slider(value = focusPosition, onValueChange = {
+                        focusPosition = it; holder.setManualFocus(true, it)
+                    }, modifier = Modifier.weight(1f))
+                    Text("远", color = Color.White)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(shape = RoundedCornerShape(50), color = Color.Black.copy(alpha = if (manualFocus) 0.6f else 0.3f),
+                    modifier = Modifier.clickable {
+                        manualFocus = !manualFocus
+                        holder.setManualFocus(manualFocus, focusPosition)
+                    }) {
+                    Row(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(if (manualFocus) Icons.Filled.TouchApp else Icons.Filled.CenterFocusStrong, null,
+                            tint = if (manualFocus) Color.Yellow else Color.White, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (manualFocus) "手动" else "自动", color = if (manualFocus) Color.Yellow else Color.White,
+                            fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Surface(shape = RoundedCornerShape(50), color = Color.Black.copy(alpha = 0.3f)) {
+                    Text(String.format(Locale.US, "%.1fx", zoom), color = Color.White,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp))
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            // 焦段按钮（按设备最大变焦生成）
+            val stops = listOf(0.5f, 1f, 2f, 5f).filter { it <= holder.maxZoom + 0.01f || it == 1f }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (stop in stops) {
+                    val active = kotlin.math.abs(zoom - stop) < 0.15f
+                    Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.35f),
+                        modifier = Modifier.size(44.dp).clickable { zoom = stop; holder.setZoom(stop) }) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(if (stop == 0.5f) "0.5x" else "${stop.toInt()}x",
+                                color = if (active) Color.Yellow else Color.White, fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(36.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.4f),
+                        modifier = Modifier.size(56.dp).clickable { galleryLauncher.launch("image/*") }) {
+                        Box(contentAlignment = Alignment.Center) { Icon(Icons.Filled.PhotoLibrary, "相册", tint = Color.White) }
+                    }
+                    Text("相册", color = Color.White, fontSize = 12.sp)
+                }
+                Surface(shape = CircleShape, color = Color.White,
+                    modifier = Modifier.size(72.dp).clickable {
+                        scanningPaused = true
+                        capturePhoto(null, manual = true)
+                    }) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Filled.PhotoCamera, "拍照", tint = Color.Black, modifier = Modifier.size(32.dp))
+                    }
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.4f),
+                        modifier = Modifier.size(56.dp).clickable {
+                            torchOn = !torchOn; holder.setTorch(torchOn)
+                        }) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(if (torchOn) Icons.Filled.FlashlightOn else Icons.Filled.FlashlightOff, "手电筒",
+                                tint = if (torchOn) Color.Yellow else Color.White)
+                        }
+                    }
+                    Text("手电筒", color = Color.White, fontSize = 12.sp)
+                }
+            }
+            TextButton(onClick = onOpenHistory) { Text("历史记录", color = Color.White.copy(alpha = 0.85f)) }
+        }
+    }
+
+    // 方向选择
+    if (showDirectionPicker) {
+        AlertDialog(onDismissRequest = { cancelDirection() },
+            title = { Text("选择方向") },
+            text = {
+                Column {
+                    pendingPhoto?.let {
+                        Image(it.asImageBitmap(), null, Modifier.fillMaxWidth().height(160.dp), contentScale = ContentScale.Crop)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    Text(pendingText ?: "", fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+                    for (dir in DIRECTIONS) {
+                        Button(onClick = { confirmDirection(dir) }, modifier = Modifier.fillMaxWidth()) { Text(dir) }
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    TextButton(onClick = { confirmDirection(null) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("跳过，不记录方向")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { cancelDirection() }) { Text("取消") } })
+    }
+
+    // 照片预览
+    previewPhoto?.let { photo ->
+        AlertDialog(onDismissRequest = { previewPhoto = null; scanningPaused = false },
+            title = { Text("照片预览") },
+            text = {
+                Column {
+                    Image(photo.asImageBitmap(), null, Modifier.fillMaxWidth().height(380.dp), contentScale = ContentScale.Fit)
+                    previewContent?.let { Text(it, modifier = Modifier.padding(top = 8.dp)) }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    // 手动拍照且开关开：先确认剪贴板车架号
+                    if (isManualPhoto && settings.manualPhotoVIN) {
+                        val clip = context.clipboardText()?.let { Vin.vinInText(it) }
+                        if (clip != null && Vin.incompleteReason(clip) == null) {
+                            showVinConfirm = clip; return@Button
+                        }
+                    }
+                    savePreview(context, scope, photo, settings, locationHelper, previewContent)
+                    previewPhoto = null; scanningPaused = false
+                }) { Text("保存照片") }
+            },
+            dismissButton = {
+                TextButton(onClick = { previewPhoto = null; scanningPaused = false }) { Text("重新扫描") }
+            })
+    }
+
+    // 确认车架号（红色加粗，与 iOS 自定义卡一致）
+    showVinConfirm?.let { vin ->
+        AlertDialog(onDismissRequest = { showVinConfirm = null },
+            title = { Text("确认车架号") },
+            text = {
+                Column {
+                    Text("剪贴板里的车架号：")
+                    Text(vin, color = Color.Red, fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                    Text("确认后水印里加上这个车架号再保存。")
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showVinConfirm = null
+                    val raw = previewRawPhoto
+                    val finalPhoto = if (raw != null)
+                        PhotoUtil.watermarked(raw, vin, previewDirection, settings, watermarkLocation())
+                    else previewPhoto
+                    if (finalPhoto != null) savePreview(context, scope, finalPhoto, settings, locationHelper, vin)
+                    previewPhoto = null; scanningPaused = false
+                }) { Text("确认添加") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showVinConfirm = null
+                    previewPhoto?.let { savePreview(context, scope, it, settings, locationHelper, previewContent) }
+                    previewPhoto = null; scanningPaused = false
+                }) { Text("不添加") }
+            })
+    }
+}
+
+fun savePreview(context: Context, scope: kotlinx.coroutines.CoroutineScope, photo: Bitmap,
+                settings: Settings, locationHelper: LocationHelper, content: String?) {
+    scope.launch(Dispatchers.IO) {
+        val diagnostic = "车架号识别 Android · ${photo.width}x${photo.height}" + (content?.let { " · $it" } ?: "")
+        val ok = PhotoUtil.saveToGallery(context, photo, settings.photoQuality, locationHelper.currentLocation, diagnostic)
+        withContext(Dispatchers.Main) { context.toast(if (ok) "照片已保存到相册" else "照片保存失败") }
+    }
+}
+
+fun imageProxyToBitmap(image: ImageProxy): Bitmap? = try {
+    val buffer = image.planes[0].buffer
+    val bytes = ByteArray(buffer.remaining()); buffer.get(bytes)
+    var bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    val rotation = image.imageInfo.rotationDegrees
+    if (bitmap != null && rotation != 0) {
+        val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+        bitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+    bitmap
+} catch (e: Exception) { null }
+
+fun scaleBitmap(bitmap: Bitmap, maxDimension: Int): Bitmap {
+    val longest = max(bitmap.width, bitmap.height)
+    if (longest <= maxDimension) return bitmap
+    val scale = maxDimension.toFloat() / longest
+    return Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt(), (bitmap.height * scale).toInt(), true)
+}
+
+fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
+    if (degrees == 0f) return bitmap
+    val matrix = Matrix().apply { postRotate(degrees) }
+    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+}
+
+/** 相册图识别：条码优先，其次 OCR 多方向（0/90/270/180）找 VIN */
+fun recognizeInBitmap(bitmap: Bitmap, callback: (String?, String?) -> Unit) {
+    val barcodeScanner = BarcodeScanning.getClient()
+    barcodeScanner.process(InputImage.fromBitmap(bitmap, 0))
+        .addOnSuccessListener { barcodes ->
+            val best = barcodes.filter { !it.rawValue.isNullOrEmpty() }
+                .sortedWith(compareByDescending<Barcode> { isOneDimensional(it.format) }
+                    .thenByDescending { (it.boundingBox?.width() ?: 0) * (it.boundingBox?.height() ?: 0) })
+                .firstOrNull()
+            if (best != null) { callback(best.rawValue, barcodeName(best.format)); return@addOnSuccessListener }
+            ocrVinInBitmap(bitmap, callback)
+        }
+        .addOnFailureListener { ocrVinInBitmap(bitmap, callback) }
+}
+
+fun ocrVinInBitmap(bitmap: Bitmap, callback: (String?, String?) -> Unit) {
+    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    val rotations = listOf(0f, 90f, 270f, 180f)
+    var best: Vin.Match? = null
+    fun next(index: Int) {
+        if (index >= rotations.size) {
+            val b = best
+            if (b != null && b.score >= 10) callback(b.vin, "车架号·钢印OCR") else callback(null, null)
+            return
+        }
+        val rotated = rotateBitmap(bitmap, rotations[index])
+        recognizer.process(InputImage.fromBitmap(rotated, 0))
+            .addOnSuccessListener { text ->
+                for (block in text.textBlocks) for (line in block.lines) {
+                    Vin.bestMatch(line.text)?.let { if (best == null || it.score > best!!.score) best = it }
+                }
+                Vin.bestMatch(text.text.replace("\n", ""))?.let {
+                    if (best == null || it.score > best!!.score) best = it
+                }
+                next(index + 1)
+            }
+            .addOnFailureListener { next(index + 1) }
+    }
+    next(0)
+}
+
+@Composable
+fun ScanOverlay(glassTransparency: Float, flash: Boolean) {
+    var scanY by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        var dir = 1f
+        while (true) {
+            scanY += dir * 0.012f
+            if (scanY >= 1f) { scanY = 1f; dir = -1f }
+            if (scanY <= 0f) { scanY = 0f; dir = 1f }
+            delay(33)
+        }
+    }
+    Canvas(Modifier.fillMaxSize()) {
+        val frameW = size.width * 0.86f
+        val frameH = size.height * 0.34f
+        val left = (size.width - frameW) / 2
+        val top = size.height * 0.30f
+        val alpha = (1f - glassTransparency).coerceIn(0f, 1f) * 0.55f
+        val glass = Color.Black.copy(alpha = alpha)
+        // 框外玻璃（四块）
+        drawRect(glass, Offset(0f, 0f), Size(size.width, top))
+        drawRect(glass, Offset(0f, top + frameH), Size(size.width, size.height - top - frameH))
+        drawRect(glass, Offset(0f, top), Size(left, frameH))
+        drawRect(glass, Offset(left + frameW, top), Size(size.width - left - frameW, frameH))
+        // 取景框四角
+        val cornerColor = if (flash) Color.Green else Color.White
+        val len = 56f; val stroke = 7f
+        val corners = listOf(
+            Offset(left, top) to listOf(Offset(left + len, top), Offset(left, top + len)),
+            Offset(left + frameW, top) to listOf(Offset(left + frameW - len, top), Offset(left + frameW, top + len)),
+            Offset(left, top + frameH) to listOf(Offset(left + len, top + frameH), Offset(left, top + frameH - len)),
+            Offset(left + frameW, top + frameH) to listOf(Offset(left + frameW - len, top + frameH), Offset(left + frameW, top + frameH - len))
+        )
+        for ((origin, ends) in corners) for (end in ends) drawLine(cornerColor, origin, end, stroke)
+        // 扫描线
+        val y = top + frameH * scanY
+        drawLine(Color(0xFF69F0AE), Offset(left + 12, y), Offset(left + frameW - 12, y), 4f)
+    }
+}
+
+@Composable
+fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
+                  onBarcode: (String, Int) -> Unit, onVinOcr: (String) -> Unit,
+                  onZoomChanged: (Float) -> Unit) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val pausedState = rememberUpdatedState(paused)
+    val barcodeCallback = rememberUpdatedState(onBarcode)
+    val vinCallback = rememberUpdatedState(onVinOcr)
+    AndroidView(factory = { ctx ->
+        val previewView = PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+        holder.previewView = previewView
+        val providerFuture = ProcessCameraProvider.getInstance(ctx)
+        providerFuture.addListener({
+            val provider = providerFuture.get()
+            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+            val imageCapture = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .build()
+            holder.imageCapture = imageCapture
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .build()
+            val barcodeScanner = BarcodeScanning.getClient()
+            val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            var busy = false
+            var lastRun = 0L
+            var pendingVin: String? = null
+            var pendingCount = 0
+            analysis.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
+                val now = System.currentTimeMillis()
+                if (pausedState.value || busy || now - lastRun < 350) { proxy.close(); return@setAnalyzer }
+                lastRun = now; busy = true
+                val bitmap = try { proxy.toBitmap() } catch (e: Exception) { null }
+                val rotation = proxy.imageInfo.rotationDegrees
+                proxy.close()
+                if (bitmap == null) { busy = false; return@setAnalyzer }
+                // 只识别取景框内区域（中心 86% 宽 × 34% 高，旋转后坐标）
+                val rotated = rotateBitmap(bitmap, rotation.toFloat())
+                val cropW = (rotated.width * 0.86f).toInt().coerceAtLeast(1)
+                val cropH = (rotated.height * 0.34f).toInt().coerceAtLeast(1)
+                val cropX = (rotated.width - cropW) / 2
+                val cropY = (rotated.height * 0.30f).toInt().coerceIn(0, rotated.height - cropH)
+                val frame = Bitmap.createBitmap(rotated, cropX, cropY, cropW, cropH)
+                val input = InputImage.fromBitmap(frame, 0)
+                barcodeScanner.process(input)
+                    .addOnSuccessListener { barcodes ->
+                        val best = barcodes.filter { !it.rawValue.isNullOrEmpty() }
+                            .sortedWith(compareByDescending<Barcode> { isOneDimensional(it.format) }
+                                .thenByDescending { (it.boundingBox?.width() ?: 0) * (it.boundingBox?.height() ?: 0) })
+                            .firstOrNull()
+                        if (best != null) {
+                            pendingVin = null; pendingCount = 0 // 条码优先
+                            busy = false
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                barcodeCallback.value(best.rawValue!!, best.format)
+                            }
+                        } else {
+                            // OCR 三方向
+                            var bestMatch: Vin.Match? = null
+                            val rotations = listOf(0f, 90f, 270f)
+                            fun next(i: Int) {
+                                if (i >= rotations.size) {
+                                    busy = false
+                                    val match = bestMatch
+                                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                        if (match == null) { pendingVin = null; pendingCount = 0 }
+                                        else {
+                                            // 两帧确认
+                                            if (pendingVin == match.vin) pendingCount++ else { pendingVin = match.vin; pendingCount = 1 }
+                                            if (pendingCount >= 2) {
+                                                pendingVin = null; pendingCount = 0
+                                                vinCallback.value(match.vin)
+                                            }
+                                        }
+                                    }
+                                    return
+                                }
+                                val img = InputImage.fromBitmap(rotateBitmap(frame, rotations[i]), 0)
+                                textRecognizer.process(img)
+                                    .addOnSuccessListener { text ->
+                                        for (block in text.textBlocks) for (line in block.lines) {
+                                            Vin.bestMatch(line.text)?.let {
+                                                if (bestMatch == null || it.score > bestMatch!!.score) bestMatch = it
+                                            }
+                                        }
+                                        Vin.bestMatch(text.text.replace("\n", ""))?.let {
+                                            if (bestMatch == null || it.score > bestMatch!!.score) bestMatch = it
+                                        }
+                                        if (bestMatch != null && bestMatch!!.score >= 16) next(rotations.size) else next(i + 1)
+                                    }
+                                    .addOnFailureListener { next(i + 1) }
+                            }
+                            next(0)
+                        }
+                    }
+                    .addOnFailureListener { busy = false }
+            }
+            try {
+                provider.unbindAll()
+                val camera = provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview, imageCapture, analysis)
+                holder.camera = camera
+                val zoomState = camera.cameraInfo.zoomState.value
+                if (zoomState != null) {
+                    holder.minZoom = zoomState.minZoomRatio
+                    holder.maxZoom = zoomState.maxZoomRatio
+                }
+                camera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
+                    if (state != null) {
+                        holder.minZoom = state.minZoomRatio; holder.maxZoom = state.maxZoomRatio
+                        onZoomChanged(state.zoomRatio)
+                    }
+                }
+            } catch (e: Exception) { }
+        }, ContextCompat.getMainExecutor(ctx))
+        previewView
+    }, modifier = Modifier.fillMaxSize())
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SimpleTopBar(title: String, onBack: () -> Unit, actions: @Composable RowScope.() -> Unit = {}) {
+    TopAppBar(title = { Text(title) },
+        navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "返回") } },
+        actions = actions)
+}
+
+@Composable
+fun RecordRow(record: ScanRecord, brand: String?, onCopy: () -> Unit, onDelete: () -> Unit) {
+    var showDelete by remember { mutableStateOf(false) }
+    Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).clickable { onCopy() }) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(when (record.typeName) {
+                "车架号" -> Icons.Filled.Pin; "条形码" -> Icons.Filled.Barcode; else -> Icons.Filled.QrCode
+            }, null, tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(record.content, fontWeight = FontWeight.SemiBold)
+                Text(buildString {
+                    append(record.formattedTime); append(" · "); append(record.typeName)
+                    record.direction?.let { append(" · "); append(it) }
+                    brand?.let { append(" · "); append(it) }
+                    append(" · "); append(record.source)
+                }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            IconButton(onClick = onCopy) { Icon(Icons.Filled.ContentCopy, "复制") }
+            IconButton(onClick = { showDelete = true }) { Icon(Icons.Filled.Delete, "删除") }
+        }
+    }
+    if (showDelete) {
+        AlertDialog(onDismissRequest = { showDelete = false }, title = { Text("删除记录") },
+            text = { Text("确定删除这条记录吗？\n${record.content}") },
+            confirmButton = { Button(onClick = { showDelete = false; onDelete() }) { Text("删除") } },
+            dismissButton = { TextButton(onClick = { showDelete = false }) { Text("取消") } })
+    }
+}
+
+@Composable
+fun HistoryScreen(records: List<ScanRecord>, brands: Map<String,String>, onBack: () -> Unit,
+                  onDelete: (String) -> Unit, onClearAll: () -> Unit, onOpenData: () -> Unit) {
+    val context = LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var showClear by remember { mutableStateOf(false) }
+    val filtered = remember(query, records.size) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) records else records.filter {
+            it.content.lowercase().contains(q) || it.symbology.lowercase().contains(q) ||
+                it.typeName.contains(q) || it.formattedTime.contains(q) ||
+                (it.direction?.contains(q) == true)
+        }
+    }
+    Scaffold(topBar = {
+        SimpleTopBar("历史记录", onBack) {
+            IconButton(onClick = onOpenData) { Icon(Icons.Filled.IosShare, "数据整理与导出") }
+            IconButton(onClick = { showClear = true }) { Icon(Icons.Filled.DeleteSweep, "清空所有记录") }
+        }
+    }) { padding ->
+        Column(Modifier.padding(padding)) {
+            OutlinedTextField(query, { query = it }, label = { Text("搜索内容 / 时间 / 方向") },
+                leadingIcon = { Icon(Icons.Filled.Search, null) },
+                modifier = Modifier.fillMaxWidth().padding(12.dp), singleLine = true)
+            if (filtered.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(if (records.isEmpty()) "暂无扫描记录" else "没有找到匹配的记录",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
+                LazyColumn {
+                    items(filtered, key = { it.id }) { record ->
+                        RecordRow(record, BrandLookup.brandName(record.content, brands),
+                            onCopy = { context.copyText(record.content); context.toast("已复制到剪贴板") },
+                            onDelete = { onDelete(record.id) })
+                    }
+                }
+            }
+        }
+    }
+    if (showClear) {
+        AlertDialog(onDismissRequest = { showClear = false }, title = { Text("清空所有记录") },
+            text = { Text("此操作不可撤销，确定要清空所有扫描记录吗？") },
+            confirmButton = { Button(onClick = { showClear = false; onClearAll() }) { Text("清空") } },
+            dismissButton = { TextButton(onClick = { showClear = false }) { Text("取消") } })
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TodayScreen(records: List<ScanRecord>, brands: Map<String,String>, onBack: () -> Unit, onDelete: (String) -> Unit) {
+    val context = LocalContext.current
+    val today = remember(records.size) {
+        val start = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        records.filter { it.timestamp >= start }
+    }
+    fun brandOf(r: ScanRecord) = BrandLookup.brandName(r.content, brands) ?: "未归类"
+    val brandCounts = remember(today.size, brands) {
+        today.groupingBy { brandOf(it) }.eachCount().entries.sortedByDescending { it.value }
+    }
+    var selectedBrand by remember { mutableStateOf("全部") }
+    LaunchedEffect(brandCounts) {
+        if (selectedBrand != "全部" && brandCounts.none { it.key == selectedBrand }) selectedBrand = "全部"
+    }
+    val filtered = if (selectedBrand == "全部") today else today.filter { brandOf(it) == selectedBrand }
+    val todayTitle = SimpleDateFormat("M月d日", Locale.CHINA).format(Date())
+    Scaffold(topBar = { SimpleTopBar("今日已扫 · $todayTitle", onBack) }) { padding ->
+        LazyColumn(Modifier.padding(padding)) {
+            item {
+                Card(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row { Text("今日总计"); Spacer(Modifier.weight(1f))
+                            Text("${filtered.size} 条", fontWeight = FontWeight.Bold) }
+                        Spacer(Modifier.height(8.dp))
+                        for (dir in DIRECTIONS) {
+                            Row { Text(dir); Spacer(Modifier.weight(1f))
+                                Text("${filtered.count { it.direction == dir }} 条") }
+                        }
+                        Row { Text("未选方向"); Spacer(Modifier.weight(1f))
+                            Text("${filtered.count { it.direction == null }} 条") }
+                    }
+                }
+                // 品牌筛选
+                Row(Modifier.padding(horizontal = 12.dp).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = selectedBrand == "全部", onClick = { selectedBrand = "全部" },
+                        label = { Text("全部（${today.size} 条）") })
+                }
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((brand, count) in brandCounts.take(4)) {
+                        FilterChip(selected = selectedBrand == brand, onClick = { selectedBrand = brand },
+                            label = { Text("$brand（$count 条）") })
+                    }
+                }
+                if (brandCounts.size > 4) {
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((brand, count) in brandCounts.drop(4).take(4)) {
+                            FilterChip(selected = selectedBrand == brand, onClick = { selectedBrand = brand },
+                                label = { Text("$brand（$count 条）") })
+                        }
+                    }
+                }
+                if (filtered.isEmpty()) {
+                    Text("该品牌今天还没有扫描记录", Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            items(filtered, key = { it.id }) { record ->
+                RecordRow(record, BrandLookup.brandName(record.content, brands),
+                    onCopy = { context.copyText(record.content); context.toast("已复制到剪贴板") },
+                    onDelete = { onDelete(record.id) })
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onOpenHistory: () -> Unit,
+                   onOpenData: () -> Unit, onOpenLocationPicker: () -> Unit, locationHelper: LocationHelper) {
+    val context = LocalContext.current
+    var tab by remember { mutableStateOf("扫码") }
+    var tick by remember { mutableIntStateOf(0) }
+    fun refresh() { tick++ }
+    Scaffold(topBar = { SimpleTopBar("设置", onBack) }) { padding ->
+        Column(Modifier.padding(padding)) {
+            TabRow(selectedTabIndex = listOf("扫码","拍照","水印","数据","关于").indexOf(tab)) {
+                for (t in listOf("扫码","拍照","水印","数据","关于")) {
+                    Tab(selected = tab == t, onClick = { tab = t }, text = { Text(t) })
+                }
+            }
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+                key(tick) {
+                    when (tab) {
+                        "扫码" -> {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("识别任何二维码 / 条形码", fontWeight = FontWeight.SemiBold)
+                                    Text("关闭后只识别以 L 开头的 17 位车架号，其他码静默忽略，不弹结果、不自动拍照。",
+                                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Switch(settings.recognizeAnyCode, { settings.recognizeAnyCode = it; refresh() })
+                            }
+                            Spacer(Modifier.height(20.dp))
+                            Text("框外玻璃透明度  ${(settings.scanGlassTransparency * 100).toInt()}%", fontWeight = FontWeight.SemiBold)
+                            Slider(settings.scanGlassTransparency, { settings.scanGlassTransparency = it; refresh() },
+                                valueRange = 0f..1f, steps = 19)
+                            Row { Text("浓（默认）", fontSize = 12.sp); Spacer(Modifier.weight(1f)); Text("完全透明", fontSize = 12.sp) }
+                            Text("只影响取景框外那层玻璃的浓淡；取景框内始终清晰，识别范围不受影响。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        "拍照" -> {
+                            Text("照片清晰度", fontWeight = FontWeight.SemiBold)
+                            for (q in listOf("低","中","高","最高")) {
+                                Row(verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().clickable { settings.photoQuality = q; refresh() }) {
+                                    RadioButton(settings.photoQuality == q, { settings.photoQuality = q; refresh() })
+                                    Text("$q" + when (q) {
+                                        "低" -> "（最长边1280像素）"; "中" -> "（最长边1920像素）"
+                                        "高" -> "（最长边3000像素，开启锐化）"; else -> "（原始相机像素，封顶4032，开启锐化）"
+                                    })
+                                }
+                            }
+                            Text("照片清晰度越高，单张体积越大；清晰度不影响扫码速度。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(16.dp))
+                            Text("闪光灯", fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                for (m in listOf("自动","开","关")) {
+                                    FilterChip(selected = settings.flashMode == m,
+                                        onClick = { settings.flashMode = m; refresh() }, label = { Text(m) })
+                                }
+                            }
+                            Text("拍照时的闪光灯模式；没有闪光灯的机型上不生效。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(16.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("扫码后自动拍照预览", fontWeight = FontWeight.SemiBold)
+                                    Text("开：扫到后拍照、选方向、预览保存；关：只选方向", fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Switch(settings.autoSavePhoto, { settings.autoSavePhoto = it; refresh() })
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("拍照添加车架号", fontWeight = FontWeight.SemiBold)
+                                    Text("从剪贴板取车架号，确认后加进水印", fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Switch(settings.manualPhotoVIN, { settings.manualPhotoVIN = it; refresh() })
+                            }
+                        }
+                        "水印" -> {
+                            // 水印预览
+                            Box(Modifier.fillMaxWidth().height(110.dp).clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF37474F))) {
+                                Surface(color = Color.Black.copy(alpha = 0.45f), shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.align(Alignment.BottomStart).padding(12.dp)) {
+                                    Column(Modifier.padding(10.dp)) {
+                                        val c = Color(PhotoUtil.watermarkColor(settings))
+                                        val scale = settings.watermarkFontScale
+                                        val (timeSize, contentSize) = when (settings.watermarkFontSize) {
+                                            "小" -> 13f to 10f; "大" -> 20f to 16f; else -> 16f to 13f
+                                        }
+                                        Text("2026-11-22 10:30:00", color = c, fontSize = (timeSize * scale).sp, fontWeight = FontWeight.Bold)
+                                        Text("LSJEM4095TK077874", color = c, fontSize = (contentSize * scale).sp)
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(16.dp))
+                            Text("水印文字大小", fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                for (s in listOf("小","中","大")) {
+                                    FilterChip(selected = settings.watermarkFontSize == s,
+                                        onClick = { settings.watermarkFontSize = s; refresh() }, label = { Text(s) })
+                                }
+                            }
+                            Text("字号倍率  ×${String.format(Locale.US, "%.2f", settings.watermarkFontScale)}")
+                            Slider(settings.watermarkFontScale, { settings.watermarkFontScale = it; refresh() },
+                                valueRange = 0.6f..2.0f, steps = 27)
+                            Row { Text("更小", fontSize = 12.sp); Spacer(Modifier.weight(1f))
+                                Text("默认 ×1.00", fontSize = 12.sp); Spacer(Modifier.weight(1f)); Text("更大", fontSize = 12.sp) }
+                            TextButton(onClick = {
+                                settings.watermarkFontSize = "中"; settings.watermarkFontScale = 1f; refresh()
+                            }) { Text("恢复默认（中号 · ×1.00）") }
+                            Text("在所选档位基础上整体缩放，水印背景框会跟着文字一起放大或缩小。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(16.dp))
+                            Text("预设颜色", fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                for (name in listOf("白色","黑色","黄色","红色","绿色")) {
+                                    FilterChip(selected = settings.watermarkColor == name && settings.watermarkCustomColorHex == null,
+                                        onClick = { settings.watermarkColor = name; settings.watermarkCustomColorHex = null; refresh() },
+                                        label = { Text(name) })
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text("自定义颜色（十六进制，如 E53935）", fontWeight = FontWeight.SemiBold)
+                            var hexInput by remember { mutableStateOf(settings.watermarkCustomColorHex ?: "") }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(hexInput, { hexInput = it.uppercase().filter { c -> c.isDigit() || c in 'A'..'F' }.take(6) },
+                                    label = { Text("RRGGBB") }, modifier = Modifier.weight(1f), singleLine = true)
+                                Spacer(Modifier.width(8.dp))
+                                Button(onClick = {
+                                    if (hexInput.length == 6) { settings.watermarkCustomColorHex = hexInput; refresh(); context.toast("水印颜色已更新") }
+                                    else context.toast("请输入 6 位十六进制颜色")
+                                }) { Text("应用") }
+                            }
+                            if (settings.watermarkCustomColorHex != null) {
+                                TextButton(onClick = { settings.watermarkCustomColorHex = null; refresh() }) { Text("恢复为预设颜色") }
+                            }
+                            Text("选好任意颜色后水印立即生效；点按上方任一预设即可恢复。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(16.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("水印显示位置", fontWeight = FontWeight.SemiBold)
+                                    Text(settings.customLocationText.ifEmpty {
+                                        locationHelper.currentAddress ?: "自动定位"
+                                    }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Switch(settings.showLocationInWatermark, { settings.showLocationInWatermark = it; refresh() })
+                            }
+                            Button(onClick = onOpenLocationPicker, modifier = Modifier.fillMaxWidth()) { Text("选择位置") }
+                            Text("水印在保存照片时绘制，不影响原始识别结果。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        "数据" -> {
+                            ListItem(headlineContent = { Text("历史记录") },
+                                supportingContent = { Text("共 $recordCount 条") },
+                                leadingContent = { Icon(Icons.Filled.History, null) },
+                                modifier = Modifier.clickable { onOpenHistory() })
+                            ListItem(headlineContent = { Text("数据整理与导出") },
+                                supportingContent = { Text("按时间/方向筛选，导出 TXT / CSV / JSON，备份恢复") },
+                                leadingContent = { Icon(Icons.Filled.IosShare, null) },
+                                modifier = Modifier.clickable { onOpenData() })
+                        }
+                        "关于" -> {
+                            Text("车架号识别", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                            Text("安卓版 1.0.0（功能对照 iOS 2.10.16）", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(16.dp))
+                            Text("功能", fontWeight = FontWeight.SemiBold)
+                            for (line in listOf(
+                                "扫码识别：二维码、条形码、车架号钢印三通道识别",
+                                "出入台账：入库、出库、移库、电检、维护方向管理",
+                                "拍照水印：照片自动叠加时间、车架号与位置水印",
+                                "历史记录：搜索、筛选，导出 TXT / CSV / JSON",
+                                "备份恢复：加密备份文件，与 iOS 版互通",
+                                "品牌前缀：按车架号前缀对照品牌"
+                            )) Text("• $line", Modifier.padding(vertical = 2.dp))
+                            Spacer(Modifier.height(16.dp))
+                            Text("关于", fontWeight = FontWeight.SemiBold)
+                            Text("作者：史冬亮")
+                            Text("邮箱：36882323@qq.com")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DataScreen(records: List<ScanRecord>, brands: Map<String,String>, store: RecordStore, settings: Settings,
+               onBack: () -> Unit, onBrandsChanged: (Map<String,String>) -> Unit,
+               onImported: (List<ScanRecord>, Map<String,String>) -> Triple<Int,Int,Int>) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var query by remember { mutableStateOf("") }
+    var range by remember { mutableStateOf("今天") }
+    var directionFilter by remember { mutableStateOf("全部") }
+    var format by remember { mutableStateOf("TXT（纯文本）") }
+    var includeBrand by remember { mutableStateOf(true) }
+    var includeDirection by remember { mutableStateOf(true) }
+    var includeTime by remember { mutableStateOf(true) }
+    var selectedDayText by remember { mutableStateOf(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())) }
+    var newPrefix by remember { mutableStateOf("") }
+    var newBrand by remember { mutableStateOf("") }
+    var showSetPassword by remember { mutableStateOf(false) }
+    var pendingImportData by remember { mutableStateOf<ByteArray?>(null) }
+    var passwordInput by remember { mutableStateOf("") }
+    var passwordConfirm by remember { mutableStateOf("") }
+    var importPassword by remember { mutableStateOf("") }
+
+    val exportRecords = remember(records.size, query, range, directionFilter, selectedDayText) {
+        val now = Calendar.getInstance()
+        val todayStart = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val (start, end) = when (range) {
+            "今天" -> todayStart to Long.MAX_VALUE
+            "近 7 天" -> (todayStart - 6L * 86400000) to Long.MAX_VALUE
+            "近 30 天" -> (todayStart - 29L * 86400000) to Long.MAX_VALUE
+            "指定某一天" -> {
+                val parsed = try { SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(selectedDayText)?.time } catch (e: Exception) { null }
+                if (parsed == null) 0L to Long.MAX_VALUE else parsed to (parsed + 86400000)
+            }
+            else -> 0L to Long.MAX_VALUE
+        }
+        records.filter { r ->
+            r.timestamp in start until end &&
+            (directionFilter == "全部" || r.direction == directionFilter.removePrefix("仅")) &&
+            (query.isBlank() || r.content.contains(query, ignoreCase = true))
+        }
+    }
+
+    fun exportRow(r: ScanRecord): List<String> {
+        val row = mutableListOf(r.content)
+        if (includeBrand) row.add(BrandLookup.brandName(r.content, brands) ?: "")
+        if (includeDirection) row.add(r.direction ?: "")
+        if (includeTime) row.add(r.formattedTime)
+        return row
+    }
+    fun headers(): List<String> {
+        val h = mutableListOf("车架号")
+        if (includeBrand) h.add("品牌")
+        if (includeDirection) h.add("方向")
+        if (includeTime) h.add("扫描时间")
+        return h
+    }
+    fun exportText(): String = when {
+        format.startsWith("CSV") -> {
+            fun esc(s: String) = "\"" + s.replace("\"", "\"\"") + "\""
+            (listOf(headers().joinToString(",") { esc(it) }) +
+                exportRecords.map { exportRow(it).joinToString(",") { f -> esc(f) } }).joinToString("\n")
+        }
+        format.startsWith("JSON") -> {
+            val arr = org.json.JSONArray()
+            for (r in exportRecords) {
+                val o = org.json.JSONObject(); val row = exportRow(r); val h = headers()
+                for (i in h.indices) o.put(h[i], row[i])
+                arr.put(o)
+            }
+            arr.toString(2)
+        }
+        else -> exportRecords.joinToString("\n") { exportRow(it).joinToString("  ") }
+    }
+    fun shareFile(fileName: String, bytes: ByteArray, mime: String) {
+        try {
+            val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, fileName); file.writeBytes(bytes)
+            val uri = FileProvider.getUriForFile(context, "com.shidongliang.qrscanner.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime; putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "导出"))
+        } catch (e: Exception) { context.toast("导出失败：${e.message}") }
+    }
+    fun doExportBackup() {
+        val password = BackupPasswordStore.load(context)
+        if (password == null) { showSetPassword = true; return }
+        scope.launch(Dispatchers.IO) {
+            val json = BackupJson.make(records, brands, settings.exportForBackup())
+            val encrypted = BackupCrypto.encrypt(json, password)
+            withContext(Dispatchers.Main) {
+                if (encrypted == null) context.toast("备份加密失败")
+                else {
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                    shareFile("QRScanner-备份-$stamp.qrbackup", encrypted, "application/octet-stream")
+                }
+            }
+        }
+    }
+    fun importJson(data: ByteArray) {
+        val snapshot = BackupJson.parse(data)
+        if (snapshot == null) { context.toast("备份文件无法识别"); return }
+        if (snapshot.settings.isNotEmpty()) settings.applyFromBackup(snapshot.settings)
+        val (added, brandAdded, total) = onImported(snapshot.records, snapshot.brands)
+        context.toast("导入完成：新增 $added 条（共 $total 条），品牌补 $brandAdded 个，设置已恢复")
+    }
+    fun handleImportBytes(data: ByteArray) {
+        if (BackupCrypto.isEncrypted(data)) {
+            val saved = BackupPasswordStore.load(context)
+            if (saved != null) {
+                scope.launch(Dispatchers.IO) {
+                    val json = BackupCrypto.decrypt(data, saved)
+                    withContext(Dispatchers.Main) {
+                        if (json == null) { pendingImportData = data; context.toast("本机密码打不开，请输入备份密码") }
+                        else importJson(json)
+                    }
+                }
+            } else pendingImportData = data
+        } else importJson(data)
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            val data = try { context.contentResolver.openInputStream(uri)?.readBytes() } catch (e: Exception) { null }
+            withContext(Dispatchers.Main) {
+                if (data == null) context.toast("文件读取失败") else handleImportBytes(data)
+            }
+        }
+    }
+
+    Scaffold(topBar = { SimpleTopBar("数据整理与导出", onBack) }) { padding ->
+        Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp)) {
+            Text("搜索", fontWeight = FontWeight.SemiBold)
+            OutlinedTextField(query, { query = it }, label = { Text("按车架号搜索") },
+                modifier = Modifier.fillMaxWidth(), singleLine = true)
+            Spacer(Modifier.height(16.dp))
+            Text("时间范围", fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (r in listOf("今天","近 7 天","近 30 天","全部")) {
+                    FilterChip(selected = range == r, onClick = { range = r }, label = { Text(r) })
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FilterChip(selected = range == "指定某一天", onClick = { range = "指定某一天" },
+                    label = { Text("指定某一天") })
+                Spacer(Modifier.width(8.dp))
+                OutlinedTextField(selectedDayText, { selectedDayText = it }, label = { Text("yyyy-MM-dd") },
+                    modifier = Modifier.weight(1f), singleLine = true)
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("入库 / 出库 / 移库 / 电检 / 维护", fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (d in listOf("全部","仅入库","仅出库","仅移库")) {
+                    FilterChip(selected = directionFilter == d, onClick = { directionFilter = d }, label = { Text(d) })
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (d in listOf("仅电检","仅维护")) {
+                    FilterChip(selected = directionFilter == d, onClick = { directionFilter = d }, label = { Text(d) })
+                }
+            }
+            Text("入库、出库、移库、电检、维护分开记录，可分别导出，也可以一次导出全部。",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(16.dp))
+            Text("品牌前缀（可手动添加）", fontWeight = FontWeight.SemiBold)
+            Text("填车架号前 5 位（或前 3 位 WMI）+ 品牌名。手动添加的优先于内置表。",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            for ((prefix, name) in brands.entries.sortedBy { it.key }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("$prefix  $name", Modifier.weight(1f))
+                    IconButton(onClick = { onBrandsChanged(brands - prefix) }) { Icon(Icons.Filled.Delete, "删除") }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(newPrefix, { newPrefix = it.uppercase().filter { c -> c.isLetterOrDigit() }.take(5) },
+                    label = { Text("前缀") }, modifier = Modifier.weight(1f), singleLine = true)
+                Spacer(Modifier.width(8.dp))
+                OutlinedTextField(newBrand, { newBrand = it }, label = { Text("品牌名") },
+                    modifier = Modifier.weight(1f), singleLine = true)
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = {
+                    if (newPrefix.length in 3..5 && newBrand.isNotBlank()) {
+                        onBrandsChanged(brands + (newPrefix to newBrand.trim()))
+                        newPrefix = ""; newBrand = ""
+                    } else context.toast("前缀填 3~5 位，品牌名不能为空")
+                }) { Text("添加") }
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("导出内容项目", fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("品牌", Modifier.weight(1f)); Switch(includeBrand, { includeBrand = it })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("入库/出库/移库/电检/维护", Modifier.weight(1f)); Switch(includeDirection, { includeDirection = it })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("扫描时间", Modifier.weight(1f)); Switch(includeTime, { includeTime = it })
+            }
+            Text("扫码内容始终导出，上面勾选的是附加项目。",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(16.dp))
+            Text("文件格式", fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (f in listOf("TXT（纯文本）","CSV（Excel 可打开）","JSON（结构化）")) {
+                    FilterChip(selected = format == f, onClick = { format = f }, label = { Text(f) })
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("数据概览", fontWeight = FontWeight.SemiBold)
+            Row { Text("可导出"); Spacer(Modifier.weight(1f)); Text("${exportRecords.size} 条") }
+            for (dir in DIRECTIONS) {
+                Row { Text(dir); Spacer(Modifier.weight(1f))
+                    Text("${exportRecords.count { it.direction == dir }} 条") }
+            }
+            val brandCounts = exportRecords.mapNotNull { BrandLookup.brandName(it.content, brands) }
+                .groupingBy { it }.eachCount().entries.sortedByDescending { it.value }
+            for ((brand, count) in brandCounts) {
+                Row { Text(brand); Spacer(Modifier.weight(1f)); Text("$count 条") }
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("内容预览", fontWeight = FontWeight.SemiBold)
+            Text("预览只显示开头部分，复制时是完整数据。",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Card(Modifier.fillMaxWidth()) {
+                Text(if (exportRecords.isEmpty()) "当前筛选条件下暂无可导出的记录"
+                    else exportText().lines().take(20).joinToString("\n"),
+                    Modifier.padding(12.dp), fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    context.copyText(exportText()); context.toast("已复制 ${exportRecords.size} 条记录到剪贴板")
+                }, modifier = Modifier.weight(1f)) { Text("复制到剪贴板") }
+                Button(onClick = {
+                    val ext = when { format.startsWith("CSV") -> "csv"; format.startsWith("JSON") -> "json"; else -> "txt" }
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                    shareFile("车架号导出-$stamp.$ext", exportText().toByteArray(Charsets.UTF_8), "text/plain")
+                }, modifier = Modifier.weight(1f)) { Text("导出文件") }
+            }
+            Spacer(Modifier.height(24.dp))
+            Text("备份文件", fontWeight = FontWeight.SemiBold)
+            Text("备份文件已加密，没有密码打不开，与 iOS 版 .qrbackup 互通。换机 / 重装后用「导入备份文件」恢复，第一次导入要输入备份密码。旧的明文 JSON 备份照常能导入。",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { doExportBackup() }, modifier = Modifier.weight(1f)) { Text("导出备份文件") }
+                Button(onClick = { importLauncher.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) { Text("导入备份文件") }
+            }
+            TextButton(onClick = { showSetPassword = true }) { Text("设置 / 修改备份密码") }
+        }
+    }
+
+    if (showSetPassword) {
+        AlertDialog(onDismissRequest = { showSetPassword = false }, title = { Text("备份密码") },
+            text = {
+                Column {
+                    Text("备份文件将用这个密码加密，没有密码打不开。请记好密码，忘了就恢复不了。")
+                    OutlinedTextField(passwordInput, { passwordInput = it }, label = { Text("密码") },
+                        visualTransformation = PasswordVisualTransformation(), singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(passwordConfirm, { passwordConfirm = it }, label = { Text("再输入一次") },
+                        visualTransformation = PasswordVisualTransformation(), singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    when {
+                        passwordInput.isEmpty() -> context.toast("密码不能为空")
+                        passwordInput != passwordConfirm -> context.toast("两次输入的密码不一致")
+                        else -> {
+                            if (BackupPasswordStore.save(context, passwordInput)) {
+                                showSetPassword = false; passwordInput = ""; passwordConfirm = ""
+                                context.toast("备份密码已保存")
+                            } else context.toast("密码保存失败")
+                        }
+                    }
+                }) { Text("确定") }
+            },
+            dismissButton = { TextButton(onClick = { showSetPassword = false }) { Text("取消") } })
+    }
+
+    pendingImportData?.let { data ->
+        AlertDialog(onDismissRequest = { pendingImportData = null }, title = { Text("输入备份密码") },
+            text = {
+                Column {
+                    Text("这个备份文件已加密，请输入导出时设置的备份密码。")
+                    OutlinedTextField(importPassword, { importPassword = it }, label = { Text("密码") },
+                        visualTransformation = PasswordVisualTransformation(), singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    scope.launch(Dispatchers.IO) {
+                        val json = BackupCrypto.decrypt(data, importPassword)
+                        withContext(Dispatchers.Main) {
+                            if (json == null) context.toast("密码不正确")
+                            else {
+                                BackupPasswordStore.save(context, importPassword)
+                                pendingImportData = null; importPassword = ""
+                                importJson(json)
+                            }
+                        }
+                    }
+                }) { Text("确定") }
+            },
+            dismissButton = { TextButton(onClick = { pendingImportData = null }) { Text("取消") } })
+    }
+}
+
+@Composable
+fun LocationPickerScreen(settings: Settings, locationHelper: LocationHelper, onBack: () -> Unit) {
+    val context = LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<Triple<String,String,Double>>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }
+    var showFavoritesOnly by remember { mutableStateOf(false) }
+    var manualText by remember { mutableStateOf("") }
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { locationHelper.onUpdate = { tick++ }; locationHelper.start() }
+    DisposableEffect(Unit) { onDispose { locationHelper.onUpdate = null } }
+
+    fun placeId(name: String, line: String) = "$name|$line"
+    Scaffold(topBar = { SimpleTopBar("选择地点", onBack) }) { padding ->
+        Column(Modifier.padding(padding).padding(16.dp)) {
+            key(tick) {
+                Text("当前定位区域", fontWeight = FontWeight.SemiBold)
+                Text(locationHelper.currentArea ?: locationHelper.currentAddress ?: "定位中…")
+                locationHelper.accuracy?.let { Text("精度 ±${it.toInt()} 米", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (settings.customLocationText.isNotEmpty()) {
+                    Text("已锁定：${settings.customLocationText}", color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(query, { query = it }, label = { Text("搜索地点") },
+                    modifier = Modifier.weight(1f), singleLine = true)
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = {
+                    if (query.isBlank()) return@Button
+                    searching = true
+                    locationHelper.searchPlaces(query) { found ->
+                        searching = false; results = found
+                        if (found.isEmpty()) context.toast("没有搜到这个地点")
+                    }
+                }) { Text("搜索") }
+            }
+            if (searching) { Spacer(Modifier.height(8.dp)); LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            Spacer(Modifier.height(12.dp))
+            val favorites = settings.favoritePlaces
+            val display = if (showFavoritesOnly)
+                favorites.map { val p = it.split("|", limit = 2); Triple(p[0], p.getOrElse(1) { "" }, 0.0) }
+            else results
+            LazyColumn(Modifier.weight(1f)) {
+                if (display.isEmpty()) {
+                    item {
+                        Text(if (showFavoritesOnly) "暂无常去地点，点地点旁的星标收藏"
+                            else "搜索附近地点，或在下方手动输入地点名",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                items(display) { (name, line, dist) ->
+                    val id = placeId(name, line)
+                    val isFav = favorites.contains(id)
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            settings.customLocationText = name; tick++; context.toast("水印位置已设为：$name")
+                        }.padding(vertical = 8.dp)) {
+                        Column(Modifier.weight(1f)) {
+                            Text(name, fontWeight = FontWeight.SemiBold)
+                            if (line.isNotEmpty()) Text(line, fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (dist > 0) Text(if (dist < 1000) "${dist.toInt()} 米" else String.format(Locale.US, "%.1f 公里", dist / 1000),
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        IconButton(onClick = {
+                            settings.favoritePlaces = if (isFav) favorites - id else listOf(id) + favorites
+                            tick++
+                        }) {
+                            Icon(if (isFav) Icons.Filled.Star else Icons.Filled.StarBorder, "常去地点",
+                                tint = if (isFav) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = {
+                            settings.customLocationText = name; tick++; context.toast("水印位置已设为：$name")
+                        }) { Text("使用") }
+                    }
+                    HorizontalDivider()
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(manualText, { manualText = it }, label = { Text("手动输入地点名") },
+                    modifier = Modifier.weight(1f), singleLine = true)
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = {
+                    if (manualText.isNotBlank()) {
+                        settings.customLocationText = manualText.trim(); tick++
+                        context.toast("水印位置已设为：${manualText.trim()}")
+                    }
+                }) { Text("使用") }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val locked = settings.customLocationText.isNotEmpty()
+                Button(onClick = {
+                    if (locked) { settings.customLocationText = ""; context.toast("已解除锁定，使用自动定位") }
+                    else locationHelper.currentAddress?.let {
+                        settings.customLocationText = it; context.toast("已锁定当前位置")
+                    } ?: context.toast("还没定位到地址")
+                    tick++
+                }, modifier = Modifier.weight(1f)) {
+                    Icon(if (locked) Icons.Filled.Lock else Icons.Filled.LockOpen, null)
+                    Spacer(Modifier.width(4.dp)); Text(if (locked) "已锁定" else "锁定")
+                }
+                Button(onClick = { locationHelper.refresh(); context.toast("正在重新定位…") },
+                    modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Filled.Refresh, null); Spacer(Modifier.width(4.dp)); Text("刷新")
+                }
+                Button(onClick = { showFavoritesOnly = !showFavoritesOnly }, modifier = Modifier.weight(1f)) {
+                    Icon(if (showFavoritesOnly) Icons.Filled.Star else Icons.Filled.StarBorder, null)
+                    Spacer(Modifier.width(4.dp)); Text("常去地点")
+                }
+            }
+        }
+    }
+}
