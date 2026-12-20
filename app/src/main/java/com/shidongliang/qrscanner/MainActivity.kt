@@ -32,6 +32,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.toBitmap
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -54,7 +55,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
@@ -87,7 +88,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.max
-import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,6 +102,10 @@ class CameraHolder {
     var camera: Camera? = null
     var imageCapture: ImageCapture? = null
     var previewView: PreviewView? = null
+    var provider: ProcessCameraProvider? = null
+    var previewUseCase: Preview? = null
+    var analysis: ImageAnalysis? = null
+    var analyzerExecutor: java.util.concurrent.ExecutorService? = null
     var maxZoom: Float = 1f
     var minZoom: Float = 1f
     fun setZoom(ratio: Float) {
@@ -169,6 +173,15 @@ fun barcodeName(format: Int): String = when (format) {
 fun isOneDimensional(format: Int) = format !in listOf(Barcode.FORMAT_QR_CODE, Barcode.FORMAT_AZTEC,
     Barcode.FORMAT_PDF417, Barcode.FORMAT_DATA_MATRIX)
 
+/** ML Kit 客户端进程内共享：避免每次进扫码页/选相册都重建、模型重复加载 */
+object MlKit {
+    val barcodeScanner by lazy {
+        BarcodeScanning.getClient(
+            BarcodeScannerOptions.Builder().enableAllPotentialBarcodes().build())
+    }
+    val textRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+}
+
 @Composable
 fun App() {
     val context = LocalContext.current
@@ -193,12 +206,13 @@ fun App() {
         if (result.values.any { it }) locationHelper.start()
     }
     LaunchedEffect(Unit) {
+        // 延后 1 秒：先让相机首屏出来、相机权限先处理，定位不抢启动路径
+        delay(1000)
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (granted) locationHelper.start()
         else locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
     }
 
-    fun reloadBrands() { scope.launch(Dispatchers.IO) { val b = store.brandMap(); withContext(Dispatchers.Main) { brands = b } } }
     fun addRecord(content: String, source: String, symbology: String, direction: String? = null): String {
         val r = ScanRecord(content = content, source = source, symbology = symbology, direction = direction)
         records.add(0, r)
@@ -271,6 +285,8 @@ fun ScanScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val holder = remember { CameraHolder() }
+    val tone = remember { try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60) } catch (e: Exception) { null } }
+    DisposableEffect(Unit) { onDispose { try { tone?.release() } catch (e: Exception) { } } }
     var hasCameraPermission by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
@@ -394,7 +410,7 @@ fun ScanScreen(
 
     fun finishScan(result: String, symbology: String, source: String) {
         context.vibrateSuccess()
-        try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60).startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (e: Exception) { }
+        try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (e: Exception) { }
         if (source == "相机") { scanFlash = true; scope.launch { delay(700); scanFlash = false } }
         val recordId = onAddRecord(result, source, symbology, null)
         context.copyText(result)
@@ -415,12 +431,20 @@ fun ScanScreen(
         scope.launch { delay(1500); successText = null }
     }
 
+    var lastIncompleteToastAt by remember { mutableLongStateOf(0L) }
     fun handleScanResult(result: String, symbology: String, source: String = "相机") {
         if (source == "相机" && pendingRecordId != null) return
-        val normalized = if (symbology.contains("车架号")) Vin.vinInText(result) ?: result
-            else Vin.vinString(result) ?: result
+        // 识别范围关闭（只认 L 开头车架号）时，记录提取出的 VIN 本身而不是整段条码文本
+        val normalized = if (symbology.contains("车架号") || !settings.recognizeAnyCode)
+            Vin.vinInText(result) ?: result
+        else Vin.vinString(result) ?: result
         if (symbology.contains("车架号")) {
-            Vin.incompleteReason(normalized)?.let { context.toast(it); scanningPaused = false; return }
+            Vin.incompleteReason(normalized)?.let {
+                // 同一误读会连续两帧触发，提示节流 3 秒避免刷屏
+                val now = System.currentTimeMillis()
+                if (now - lastIncompleteToastAt > 3000) { lastIncompleteToastAt = now; context.toast(it) }
+                scanningPaused = false; return
+            }
         }
         if (source == "相机" && records.any { it.content == normalized && System.currentTimeMillis() - it.timestamp < 5000 }) {
             context.copyText(normalized); context.toast("刚记录过，未重复添加（已复制到剪贴板）"); return
@@ -435,14 +459,15 @@ fun ScanScreen(
     val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.Default) {
-            val bitmap = try {
-                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-            } catch (e: Exception) { null }
+            val bitmap = decodeSampled(context, uri, 1800)
             if (bitmap == null) { withContext(Dispatchers.Main) { context.toast("图片读取失败") }; return@launch }
             val scaled = scaleBitmap(bitmap, 1800)
             recognizeInBitmap(scaled) { result, symbology ->
                 scope.launch(Dispatchers.Main) {
                     if (result == null) context.toast("未识别到二维码 / 条形码 / 车架号")
+                    else if (!settings.recognizeAnyCode &&
+                        Vin.vinInText(result)?.startsWith("L") != true)
+                        context.toast("识别范围已限制为 L 开头车架号，未记录")
                     else handleScanResult(result, symbology ?: "未知", "相册")
                 }
             }
@@ -465,7 +490,7 @@ fun ScanScreen(
                 },
                 onZoomChanged = { zoom = it })
             // 框外玻璃 + 取景框 + 扫描线
-            ScanOverlay(settings.scanGlassTransparency, scanFlash)
+            ScanOverlay(settings.scanGlassTransparency, scanFlash, running = !scanningPaused && previewPhoto == null)
             // 点按对焦 + 双指变焦
             Box(Modifier.fillMaxSize().pointerInput(Unit) {
                 detectTapGestures { offset ->
@@ -735,10 +760,52 @@ fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
 }
 
-/** 相册图识别：条码优先，其次 OCR 多方向（0/90/270/180）找 VIN */
+/** 相册图采样解码：先读尺寸再按倍率缩小，避免 12MP 原图整张进内存 */
+fun decodeSampled(context: Context, uri: Uri, maxDimension: Int): Bitmap? = try {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDimension) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+} catch (e: Exception) { null }
+
+/** 去色 + 拉对比：把钢印低对比笔画拉出来（与 iOS boosted 一致） */
+fun boostedBitmap(src: Bitmap): Bitmap {
+    val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(out)
+    val paint = android.graphics.Paint().apply {
+        colorFilter = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix().apply {
+            setSaturation(0f)
+            postConcat(android.graphics.ColorMatrix(floatArrayOf(
+                2.1f, 0f, 0f, 0f, -140f,
+                0f, 2.1f, 0f, 0f, -140f,
+                0f, 0f, 2.1f, 0f, -140f,
+                0f, 0f, 0f, 1f, 0f)))
+        })
+    }
+    canvas.drawBitmap(src, 0f, 0f, paint)
+    return out
+}
+
+/** 一段 ML Kit 文字里找 VIN：逐行、逐词、整段拼接都试（反光切段时拼接才找得到） */
+fun bestVinInText(text: com.google.mlkit.vision.text.Text): Vin.Match? {
+    var best: Vin.Match? = null
+    fun consider(t: String) {
+        Vin.bestMatch(t)?.let { if (best == null || it.score > best!!.score) best = it }
+    }
+    val joined = StringBuilder()
+    for (block in text.textBlocks) for (line in block.lines) {
+        consider(line.text); joined.append(line.text)
+        for (element in line.elements) consider(element.text)
+    }
+    consider(joined.toString())
+    return best
+}
+
+/** 相册图识别：条码优先，其次 OCR 原图+增强图多方向（0/90/270/180）找 VIN */
 fun recognizeInBitmap(bitmap: Bitmap, callback: (String?, String?) -> Unit) {
-    val barcodeScanner = BarcodeScanning.getClient()
-    barcodeScanner.process(InputImage.fromBitmap(bitmap, 0))
+    MlKit.barcodeScanner.process(InputImage.fromBitmap(bitmap, 0))
         .addOnSuccessListener { barcodes ->
             val best = barcodes.filter { !it.rawValue.isNullOrEmpty() }
                 .sortedWith(compareByDescending<Barcode> { isOneDimensional(it.format) }
@@ -751,35 +818,36 @@ fun recognizeInBitmap(bitmap: Bitmap, callback: (String?, String?) -> Unit) {
 }
 
 fun ocrVinInBitmap(bitmap: Bitmap, callback: (String?, String?) -> Unit) {
-    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     val rotations = listOf(0f, 90f, 270f, 180f)
+    val variants = listOf(bitmap, boostedBitmap(bitmap))
     var best: Vin.Match? = null
-    fun next(index: Int) {
-        if (index >= rotations.size) {
+    // 原图四方向先跑；已拿到校验位正确的高分（≥16）就不再跑增强图
+    fun next(variant: Int, index: Int) {
+        if (variant >= variants.size) {
             val b = best
             if (b != null && b.score >= 10) callback(b.vin, "车架号·钢印OCR") else callback(null, null)
             return
         }
-        val rotated = rotateBitmap(bitmap, rotations[index])
-        recognizer.process(InputImage.fromBitmap(rotated, 0))
+        if (index >= rotations.size) {
+            if (best != null && best!!.score >= 16) next(variants.size, 0) else next(variant + 1, 0)
+            return
+        }
+        val rotated = rotateBitmap(variants[variant], rotations[index])
+        MlKit.textRecognizer.process(InputImage.fromBitmap(rotated, 0))
             .addOnSuccessListener { text ->
-                for (block in text.textBlocks) for (line in block.lines) {
-                    Vin.bestMatch(line.text)?.let { if (best == null || it.score > best!!.score) best = it }
-                }
-                Vin.bestMatch(text.text.replace("\n", ""))?.let {
-                    if (best == null || it.score > best!!.score) best = it
-                }
-                next(index + 1)
+                bestVinInText(text)?.let { if (best == null || it.score > best!!.score) best = it }
+                next(variant, index + 1)
             }
-            .addOnFailureListener { next(index + 1) }
+            .addOnFailureListener { next(variant, index + 1) }
     }
-    next(0)
+    next(0, 0)
 }
 
 @Composable
-fun ScanOverlay(glassTransparency: Float, flash: Boolean) {
+fun ScanOverlay(glassTransparency: Float, flash: Boolean, running: Boolean = true) {
     var scanY by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(running) {
+        if (!running) return@LaunchedEffect
         var dir = 1f
         while (true) {
             scanY += dir * 0.012f
@@ -820,11 +888,11 @@ fun ScanOverlay(glassTransparency: Float, flash: Boolean) {
 fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                   onBarcode: (String, Int) -> Unit, onVinOcr: (String) -> Unit,
                   onZoomChanged: (Float) -> Unit) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val pausedState = rememberUpdatedState(paused)
     val barcodeCallback = rememberUpdatedState(onBarcode)
     val vinCallback = rememberUpdatedState(onVinOcr)
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
     AndroidView(factory = { ctx ->
         val previewView = PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
         holder.previewView = previewView
@@ -836,60 +904,69 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .build()
             holder.imageCapture = imageCapture
+            // 分析分辨率明确给 1280x720：默认常只有 640x480，钢印小字/远条码认不出
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .setTargetResolution(android.util.Size(1280, 720))
                 .build()
-            val barcodeScanner = BarcodeScanning.getClient()
-            val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            holder.analysis = analysis; holder.previewUseCase = preview; holder.provider = provider
             var busy = false
             var lastRun = 0L
             var pendingVin: String? = null
             var pendingCount = 0
-            analysis.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
+            val executor = Executors.newSingleThreadExecutor()
+            holder.analyzerExecutor = executor
+            analysis.setAnalyzer(executor) { proxy ->
                 val now = System.currentTimeMillis()
-                if (pausedState.value || busy || now - lastRun < 350) { proxy.close(); return@setAnalyzer }
+                if (pausedState.value) { pendingVin = null; pendingCount = 0; proxy.close(); return@setAnalyzer }
+                if (busy || now - lastRun < 300) { proxy.close(); return@setAnalyzer }
                 lastRun = now; busy = true
-                val bitmap = try {
-                    val plane = proxy.planes[0]
-                    val bmp = Bitmap.createBitmap(proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
-                    plane.buffer.rewind(); bmp.copyPixelsFromBuffer(plane.buffer); bmp
-                } catch (e: Exception) { null }
                 val rotation = proxy.imageInfo.rotationDegrees
-                proxy.close()
-                if (bitmap == null) { busy = false; return@setAnalyzer }
-                // 只识别取景框内区域（中心 86% 宽 × 34% 高，旋转后坐标）
-                val rotated = rotateBitmap(bitmap, rotation.toFloat())
-                val cropW = (rotated.width * 0.86f).toInt().coerceAtLeast(1)
-                val cropH = (rotated.height * 0.34f).toInt().coerceAtLeast(1)
-                val cropX = (rotated.width - cropW) / 2
-                val cropY = (rotated.height * 0.30f).toInt().coerceIn(0, rotated.height - cropH)
-                val frame = Bitmap.createBitmap(rotated, cropX, cropY, cropW, cropH)
-                val input = InputImage.fromBitmap(frame, 0)
-                barcodeScanner.process(input)
+                val mediaImage = proxy.image
+                if (mediaImage == null) { busy = false; proxy.close(); return@setAnalyzer }
+                // 条码直接吃相机帧（零拷贝），不再每帧整幅转 Bitmap
+                val input = InputImage.fromMediaImage(mediaImage, rotation)
+                // 取景框在旋转后画面中的范围（中心 86% 宽、30% 起 34% 高，与覆盖层一致）
+                val rotW = if (rotation == 90 || rotation == 270) proxy.height else proxy.width
+                val rotH = if (rotation == 90 || rotation == 270) proxy.width else proxy.height
+                val frameLeft = rotW * 0.07f; val frameRight = rotW * 0.93f
+                val frameTop = rotH * 0.30f; val frameBottom = rotH * 0.64f
+                fun inFrame(barcode: Barcode): Boolean {
+                    val box = barcode.boundingBox ?: return true
+                    val cx = box.exactCenterX(); val cy = box.exactCenterY()
+                    return cx in frameLeft..frameRight && cy in frameTop..frameBottom
+                }
+                MlKit.barcodeScanner.process(input)
                     .addOnSuccessListener { barcodes ->
-                        val best = barcodes.filter { !it.rawValue.isNullOrEmpty() }
+                        val best = barcodes.filter { !it.rawValue.isNullOrEmpty() && inFrame(it) }
                             .sortedWith(compareByDescending<Barcode> { isOneDimensional(it.format) }
                                 .thenByDescending { (it.boundingBox?.width() ?: 0) * (it.boundingBox?.height() ?: 0) })
                             .firstOrNull()
                         if (best != null) {
                             pendingVin = null; pendingCount = 0 // 条码优先
-                            busy = false
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                barcodeCallback.value(best.rawValue!!, best.format)
-                            }
+                            busy = false; proxy.close()
+                            mainHandler.post { barcodeCallback.value(best.rawValue!!, best.format) }
                         } else {
-                            // OCR 三方向
+                            // 条码没认到才转 Bitmap 裁取景框跑 OCR（钢印通道）
+                            val bitmap = try { proxy.toBitmap() } catch (e: Exception) { null }
+                            proxy.close()
+                            if (bitmap == null) { busy = false; return@addOnSuccessListener }
+                            val rotated = rotateBitmap(bitmap, rotation.toFloat())
+                            val cropW = (rotated.width * 0.86f).toInt().coerceAtLeast(1)
+                            val cropH = (rotated.height * 0.34f).toInt().coerceAtLeast(1)
+                            val cropX = (rotated.width - cropW) / 2
+                            val cropY = (rotated.height * 0.30f).toInt().coerceIn(0, rotated.height - cropH)
+                            val frame = Bitmap.createBitmap(rotated, cropX, cropY, cropW, cropH)
                             var bestMatch: Vin.Match? = null
                             val rotations = listOf(0f, 90f, 270f)
                             fun next(i: Int) {
                                 if (i >= rotations.size) {
                                     busy = false
                                     val match = bestMatch
-                                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    mainHandler.post {
                                         if (match == null) { pendingVin = null; pendingCount = 0 }
                                         else {
-                                            // 两帧确认
+                                            // 两帧确认（与 iOS 一致：单帧校验位对也可能是两位误读抵消）
                                             if (pendingVin == match.vin) pendingCount++ else { pendingVin = match.vin; pendingCount = 1 }
                                             if (pendingCount >= 2) {
                                                 pendingVin = null; pendingCount = 0
@@ -900,14 +977,9 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                                     return
                                 }
                                 val img = InputImage.fromBitmap(rotateBitmap(frame, rotations[i]), 0)
-                                textRecognizer.process(img)
+                                MlKit.textRecognizer.process(img)
                                     .addOnSuccessListener { text ->
-                                        for (block in text.textBlocks) for (line in block.lines) {
-                                            Vin.bestMatch(line.text)?.let {
-                                                if (bestMatch == null || it.score > bestMatch!!.score) bestMatch = it
-                                            }
-                                        }
-                                        Vin.bestMatch(text.text.replace("\n", ""))?.let {
+                                        bestVinInText(text)?.let {
                                             if (bestMatch == null || it.score > bestMatch!!.score) bestMatch = it
                                         }
                                         if (bestMatch != null && bestMatch!!.score >= 16) next(rotations.size) else next(i + 1)
@@ -917,7 +989,7 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                             next(0)
                         }
                     }
-                    .addOnFailureListener { busy = false }
+                    .addOnFailureListener { busy = false; proxy.close() }
             }
             try {
                 provider.unbindAll()
@@ -938,6 +1010,13 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
             } catch (e: Exception) { }
         }, ContextCompat.getMainExecutor(ctx))
         previewView
+    }, onRelease = {
+        // 离开扫码页立即解绑相机并停分析线程，不在后台占相机耗电
+        try {
+            holder.provider?.unbind(holder.previewUseCase, holder.imageCapture, holder.analysis)
+        } catch (e: Exception) { }
+        holder.analyzerExecutor?.shutdown()
+        holder.camera = null; holder.imageCapture = null; holder.previewView = null
     }, modifier = Modifier.fillMaxSize())
 }
 
