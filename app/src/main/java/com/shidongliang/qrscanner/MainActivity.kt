@@ -349,6 +349,8 @@ fun ScanScreen(
 
     var torchOn by remember { mutableStateOf(false) }
     var flashMode by remember(settingsTick) { mutableStateOf(settings.flashMode) }
+    // 扫描后复制车架号快捷开关：与设置页同一状态，settingsTick 变化（从设置返回）时同步刷新
+    var scanCopyOnly by remember(settingsTick) { mutableStateOf(settings.scanCopyOnly) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var manualFocus by remember { mutableStateOf(false) }
     var focusPosition by remember { mutableFloatStateOf(0.5f) }
@@ -685,6 +687,23 @@ fun ScanScreen(
                 Text("今日已扫 $todayCount", color = Color.White, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             }
             Spacer(Modifier.weight(1f))
+            // 快捷开关：扫描后复制车架号（与设置页同步）。开=绿底高亮，关=半透明黑底
+            Surface(shape = RoundedCornerShape(50),
+                color = if (scanCopyOnly) Color(0xFF1B5E20) else Color.Black.copy(alpha = 0.45f),
+                modifier = Modifier.clickable {
+                    scanCopyOnly = !scanCopyOnly
+                    settings.scanCopyOnly = scanCopyOnly
+                    context.toast(if (scanCopyOnly) "扫描后复制车架号：开" else "扫描后复制车架号：关")
+                }) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.ContentCopy, "扫描后复制车架号",
+                        tint = if (scanCopyOnly) Color(0xFFA5D6A7) else Color.White.copy(alpha = 0.7f),
+                        modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("复制", color = if (scanCopyOnly) Color.White else Color.White.copy(alpha = 0.7f),
+                        fontSize = 13.sp, fontWeight = if (scanCopyOnly) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
             IconButton(onClick = {
                 flashMode = when (flashMode) { "自动" -> "开"; "开" -> "关"; else -> "自动" }
                 settings.flashMode = flashMode; context.toast("闪光灯：$flashMode")
