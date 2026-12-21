@@ -536,6 +536,9 @@ fun ScanScreen(
     }
 
     var lastIncompleteToastAt by remember { mutableLongStateOf(0L) }
+    // 只复制模式防连帧刷屏：同一内容 1.5 秒内只复制提示一次，之后重复扫同一车架号照样复制
+    var lastCopyOnlyText by remember { mutableStateOf<String?>(null) }
+    var lastCopyOnlyAt by remember { mutableLongStateOf(0L) }
     fun handleScanResult(result: String, symbology: String, source: String = "相机") {
         if (pendingRecordId != null || showDirectionPicker || previewPhoto != null) {
             if (source == "相册") context.toast("正在处理上一条，请先完成确认")
@@ -565,6 +568,23 @@ fun ScanScreen(
                 if (now - lastIncompleteToastAt > 3000) { lastIncompleteToastAt = now; context.toast(it) }
                 scanningPaused = false; return
             }
+        }
+        // 只复制车架号：识别成功（校验/两帧确认/条码优先规则不变）后只复制到剪贴板，
+        // 不入库、不拍照、不弹方向选择，立即解锁可连续扫；重复扫同一车架号也复制并提示
+        //（不走下面的重复记录拦截）。相机连帧对同一内容 1.5 秒内只提示一次防刷屏。
+        if (settings.scanCopyOnly) {
+            val now = System.currentTimeMillis()
+            if (source == "相机" && normalized == lastCopyOnlyText && now - lastCopyOnlyAt < 1500) return
+            lastCopyOnlyText = normalized; lastCopyOnlyAt = now
+            context.vibrateSuccess()
+            try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (e: Exception) { }
+            if (source == "相机") { scanFlash = true; scope.launch { delay(700); scanFlash = false } }
+            context.copyText(normalized)
+            successText = normalized
+            context.toast("已复制车架号：$normalized")
+            scanningPaused = false
+            scope.launch { delay(1500); if (successText == normalized) successText = null }
+            return
         }
         if (source == "相机" && records.any { it.content == normalized && System.currentTimeMillis() - it.timestamp < 5000 }) {
             context.copyText(normalized); context.toast("刚记录过，未重复添加（已复制到剪贴板）"); return
@@ -1481,6 +1501,7 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
     var tab by remember { mutableStateOf("扫码") }
     // 本地状态驱动界面、写穿到设置存储：不再整页 key 重建，拖滑杆不断、输入不丢
     var recognizeAny by remember { mutableStateOf(settings.recognizeAnyCode) }
+    var copyOnly by remember { mutableStateOf(settings.scanCopyOnly) }
     var glassTransparency by remember { mutableFloatStateOf(settings.scanGlassTransparency) }
     var photoQuality by remember { mutableStateOf(settings.photoQuality) }
     var flashModeSetting by remember { mutableStateOf(settings.flashMode) }
@@ -1510,6 +1531,15 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Switch(recognizeAny, { recognizeAny = it; settings.recognizeAnyCode = it })
+                            }
+                            Spacer(Modifier.height(16.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("只复制车架号", fontWeight = FontWeight.SemiBold)
+                                    Text("扫描后只复制到剪贴板，不入库不拍照",
+                                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Switch(copyOnly, { copyOnly = it; settings.scanCopyOnly = it })
                             }
                             Spacer(Modifier.height(20.dp))
                             Text("框外玻璃透明度  ${(glassTransparency * 100).toInt()}%", fontWeight = FontWeight.SemiBold)
@@ -1708,7 +1738,7 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                         }
                         "关于" -> {
                             Text("车架号识别", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                            Text("安卓版 1.1.0 正式版（功能对照 iOS 2.10.20）", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("安卓版 1.2.0 正式版", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.height(16.dp))
                             Text("功能", fontWeight = FontWeight.SemiBold)
                             for (line in listOf(
