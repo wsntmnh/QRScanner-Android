@@ -246,6 +246,9 @@ class Settings(context: Context) {
         set(v) = prefs.edit().putBoolean("manual_photo_vin_enabled", v).apply()
     var recognizeAnyCode: Boolean get() = prefs.getBoolean("recognize_any_code", true)
         set(v) = prefs.edit().putBoolean("recognize_any_code", v).apply()
+    /** 只复制车架号：开时扫描成功只复制到剪贴板，不入库、不拍照、不弹方向选择。默认关，键名与 iOS 互通 */
+    var scanCopyOnly: Boolean get() = prefs.getBoolean("scan_copy_only", false)
+        set(v) = prefs.edit().putBoolean("scan_copy_only", v).apply()
     var scanGlassTransparency: Float get() = prefs.getFloat("scan_glass_transparency", 0.4f)
         set(v) = prefs.edit().putFloat("scan_glass_transparency", v).apply()
     var photoQuality: String get() = prefs.getString("photo_quality_preset", "最高") ?: "最高"
@@ -277,7 +280,7 @@ class Settings(context: Context) {
 
     val backupKeys = listOf("auto_save_photo_enabled","photo_quality_preset","watermark_font_size",
         "show_location_in_watermark","custom_location_text","watermark_color_key","watermark_font_scale",
-        "watermark_custom_color_hex","recognize_any_code","scan_glass_transparency","flash_mode","manual_photo_vin_enabled",
+        "watermark_custom_color_hex","recognize_any_code","scan_copy_only","scan_glass_transparency","flash_mode","manual_photo_vin_enabled",
         "watermark_signature_text","watermark_signature_font","favorite_place_ids")
     /** 导出含全部设置键的当前值（没改过的也写默认值）：导入到另一台时完整覆盖，不留旧值残留。
      *  收藏地点（favorite_place_ids）一并进备份，换行分隔，与本机存储格式一致。 */
@@ -285,6 +288,7 @@ class Settings(context: Context) {
         "auto_save_photo_enabled" to "b:" + if (autoSavePhoto) "1" else "0",
         "manual_photo_vin_enabled" to "b:" + if (manualPhotoVIN) "1" else "0",
         "recognize_any_code" to "b:" + if (recognizeAnyCode) "1" else "0",
+        "scan_copy_only" to "b:" + if (scanCopyOnly) "1" else "0",
         "show_location_in_watermark" to "b:" + if (showLocationInWatermark) "1" else "0",
         "scan_glass_transparency" to "d:$scanGlassTransparency",
         "watermark_font_scale" to "d:$watermarkFontScale",
