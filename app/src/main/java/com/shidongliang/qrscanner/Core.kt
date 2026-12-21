@@ -246,7 +246,7 @@ class Settings(context: Context) {
         set(v) = prefs.edit().putBoolean("manual_photo_vin_enabled", v).apply()
     var recognizeAnyCode: Boolean get() = prefs.getBoolean("recognize_any_code", true)
         set(v) = prefs.edit().putBoolean("recognize_any_code", v).apply()
-    /** 只复制车架号：开时扫描成功只复制到剪贴板，不入库、不拍照、不弹方向选择。默认关，键名与 iOS 互通 */
+    /** 扫描后复制车架号：开时识别成功自动复制车架号到剪贴板，记录照常保存（方向选择/入库/拍照不变）。默认关，键名与 iOS 互通 */
     var scanCopyOnly: Boolean get() = prefs.getBoolean("scan_copy_only", false)
         set(v) = prefs.edit().putBoolean("scan_copy_only", v).apply()
     var scanGlassTransparency: Float get() = prefs.getFloat("scan_glass_transparency", 0.4f)
