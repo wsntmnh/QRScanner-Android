@@ -508,7 +508,12 @@ fun ScanScreen(
         try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (e: Exception) { }
         if (source == "相机") { scanFlash = true; scope.launch { delay(700); scanFlash = false } }
         val recordId = onAddRecord(result, source, symbology, null)
-        context.copyText(result)
+        // 开关开时剪贴板只放车架号本身（条码带多余文本也只复制 VIN），并提示已复制；记录照常保存
+        if (settings.scanCopyOnly) {
+            val vin = Vin.vinInText(result) ?: result
+            context.copyText(vin)
+            context.toast("已复制车架号：$vin")
+        } else context.copyText(result)
         successText = result
         if (source == "相册") {
             scope.launch { delay(1500); successText = null; scanningPaused = false }
@@ -536,9 +541,6 @@ fun ScanScreen(
     }
 
     var lastIncompleteToastAt by remember { mutableLongStateOf(0L) }
-    // 只复制模式防连帧刷屏：同一内容 1.5 秒内只复制提示一次，之后重复扫同一车架号照样复制
-    var lastCopyOnlyText by remember { mutableStateOf<String?>(null) }
-    var lastCopyOnlyAt by remember { mutableLongStateOf(0L) }
     fun handleScanResult(result: String, symbology: String, source: String = "相机") {
         if (pendingRecordId != null || showDirectionPicker || previewPhoto != null) {
             if (source == "相册") context.toast("正在处理上一条，请先完成确认")
@@ -569,23 +571,9 @@ fun ScanScreen(
                 scanningPaused = false; return
             }
         }
-        // 只复制车架号：识别成功（校验/两帧确认/条码优先规则不变）后只复制到剪贴板，
-        // 不入库、不拍照、不弹方向选择，立即解锁可连续扫；重复扫同一车架号也复制并提示
-        //（不走下面的重复记录拦截）。相机连帧对同一内容 1.5 秒内只提示一次防刷屏。
-        if (settings.scanCopyOnly) {
-            val now = System.currentTimeMillis()
-            if (source == "相机" && normalized == lastCopyOnlyText && now - lastCopyOnlyAt < 1500) return
-            lastCopyOnlyText = normalized; lastCopyOnlyAt = now
-            context.vibrateSuccess()
-            try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (e: Exception) { }
-            if (source == "相机") { scanFlash = true; scope.launch { delay(700); scanFlash = false } }
-            context.copyText(normalized)
-            successText = normalized
-            context.toast("已复制车架号：$normalized")
-            scanningPaused = false
-            scope.launch { delay(1500); if (successText == normalized) successText = null }
-            return
-        }
+        // 扫描后复制车架号：识别成功（校验/两帧确认/条码优先规则不变）先复制车架号到剪贴板，
+        // 然后照常走方向选择/入库/拍照；重复扫同一车架号也复制（下面的重复拦截同样会复制）。
+        if (settings.scanCopyOnly) context.copyText(Vin.vinInText(normalized) ?: normalized)
         if (source == "相机" && records.any { it.content == normalized && System.currentTimeMillis() - it.timestamp < 5000 }) {
             context.copyText(normalized); context.toast("刚记录过，未重复添加（已复制到剪贴板）"); return
         }
@@ -1535,8 +1523,8 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                             Spacer(Modifier.height(16.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text("只复制车架号", fontWeight = FontWeight.SemiBold)
-                                    Text("扫描后只复制到剪贴板，不入库不拍照",
+                                    Text("扫描后复制车架号", fontWeight = FontWeight.SemiBold)
+                                    Text("识别成功自动复制车架号到剪贴板，记录照常保存",
                                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Switch(copyOnly, { copyOnly = it; settings.scanCopyOnly = it })
