@@ -82,6 +82,9 @@ object Vin {
         }
         return first
     }
+    /** 「仅 L 开头」模式的完整校验：L 开头 + 17 位 + 校验位正确，缺一不可 */
+    fun isValidLStartVin(vin: String): Boolean =
+        vin.startsWith("L") && incompleteReason(vin) == null
     fun incompleteReason(vin: String): String? {
         val v = vin.trim().uppercase()
         if (v.length != 17) return "车架号不完整，应为 17 位（当前 ${v.length} 位），请重新扫描"
@@ -132,8 +135,8 @@ object BrandLookup {
         "LHG" to "广汽本田","LFM" to "一汽丰田","LZW" to "上汽通用五菱","LVS" to "长安福特","LDC" to "神龙汽车")
     fun brandName(content: String, user: Map<String,String>): String? {
         val vin = Vin.vinString(content) ?: return null
-        val p5 = vin.take(5); val p3 = vin.take(3)
-        return user[p5] ?: builtin[p5] ?: user[p3] ?: builtin[p3]
+        val p5 = vin.take(5); val p4 = vin.take(4); val p3 = vin.take(3)
+        return user[p5] ?: builtin[p5] ?: user[p4] ?: builtin[p4] ?: user[p3] ?: builtin[p3]
     }
 }
 
@@ -160,6 +163,22 @@ class RecordStore(context: Context) : SQLiteOpenHelper(context, "QRRecords.sqlit
         }
         return writableDatabase.insertWithOnConflict("records", null, v, SQLiteDatabase.CONFLICT_IGNORE) >= 0
     }
+    /** 批量插入走单事务：导入中途失败不留半截数据 */
+    @Synchronized fun insertAll(list: List<ScanRecord>): Int {
+        val db = writableDatabase; var added = 0; db.beginTransaction()
+        try {
+            for (r in list) {
+                val v = ContentValues().apply {
+                    put("id", r.id); put("content", r.content); put("timestamp", r.timestamp / 1000.0)
+                    put("source", r.source); put("symbology", r.symbology)
+                    if (r.direction == null) putNull("direction") else put("direction", r.direction)
+                }
+                if (db.insertWithOnConflict("records", null, v, SQLiteDatabase.CONFLICT_IGNORE) >= 0) added++
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        return added
+    }
     @Synchronized fun updateDirection(id: String, direction: String?) {
         val v = ContentValues().apply { if (direction == null) putNull("direction") else put("direction", direction) }
         writableDatabase.update("records", v, "id=?", arrayOf(id))
@@ -180,6 +199,43 @@ class RecordStore(context: Context) : SQLiteOpenHelper(context, "QRRecords.sqlit
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }
+}
+
+/**
+ * 签名字体标识与 iOS 互通：备份里存标识（pingfang/songti/kaiti/yuanti/hannotate/xingkai/
+ * libian/baoli/weibei/wawati，与 iOS SignatureFont.candidates 一致），安卓按标识映射到本机字体族绘制。
+ * 安卓独有的等宽/细体/窄体用 monospace/light/condensed 标识；iOS 导入不认识的标识会回退系统半粗体。
+ * 旧版安卓存的是字体族名（sans-serif/serif/cursive…），normalize 一并映射，老备份/老设置不丢字体选择。
+ */
+object SignatureFonts {
+    data class Option(val identifier: String, val displayName: String, val family: String)
+    val options = listOf(
+        Option("pingfang", "默认", "sans-serif"),
+        Option("songti", "宋体", "serif"),
+        Option("kaiti", "楷体", "serif"),
+        Option("hannotate", "手写体", "cursive"),
+        Option("xingkai", "行楷", "cursive"),
+        Option("yuanti", "圆体", "sans-serif"),
+        Option("libian", "隶变", "serif"),
+        Option("baoli", "报隶", "serif"),
+        Option("weibei", "魏碑", "serif"),
+        Option("wawati", "娃娃体", "cursive"),
+        Option("monospace", "等宽", "monospace"),
+        Option("light", "细体", "sans-serif-light"),
+        Option("condensed", "窄体", "sans-serif-condensed")
+    )
+    private val legacyFamilies = mapOf(
+        "sans-serif" to "pingfang", "serif" to "songti", "cursive" to "hannotate",
+        "monospace" to "monospace", "sans-serif-light" to "light",
+        "sans-serif-condensed" to "condensed"
+    )
+    fun normalize(raw: String?): String {
+        val v = raw?.trim().orEmpty()
+        if (options.any { it.identifier == v }) return v
+        return legacyFamilies[v] ?: "pingfang"
+    }
+    fun familyOf(identifier: String): String =
+        options.firstOrNull { it.identifier == normalize(identifier) }?.family ?: "sans-serif"
 }
 
 class Settings(context: Context) {
@@ -211,8 +267,10 @@ class Settings(context: Context) {
     /** 文字签名：姓名文字 + 字体族名，绘制在照片右下角；随备份一起导出/导入。空文字 = 无签名 */
     var signatureText: String get() = prefs.getString("watermark_signature_text", "") ?: ""
         set(v) = prefs.edit().putString("watermark_signature_text", v).apply()
-    var signatureFont: String get() = prefs.getString("watermark_signature_font", "sans-serif") ?: "sans-serif"
-        set(v) = prefs.edit().putString("watermark_signature_font", v).apply()
+    /** 签名字体存与 iOS 互通的标识（pingfang/songti/kaiti/hannotate…），旧版安卓字体族名自动映射 */
+    var signatureFont: String
+        get() = SignatureFonts.normalize(prefs.getString("watermark_signature_font", null))
+        set(v) = prefs.edit().putString("watermark_signature_font", SignatureFonts.normalize(v)).apply()
     var favoritePlaces: List<String>
         get() = (prefs.getString("favorite_place_ids", "") ?: "").split("\n").filter { it.isNotEmpty() }
         set(v) = prefs.edit().putString("favorite_place_ids", v.joinToString("\n")).apply()
@@ -220,20 +278,26 @@ class Settings(context: Context) {
     val backupKeys = listOf("auto_save_photo_enabled","photo_quality_preset","watermark_font_size",
         "show_location_in_watermark","custom_location_text","watermark_color_key","watermark_font_scale",
         "watermark_custom_color_hex","recognize_any_code","scan_glass_transparency","flash_mode","manual_photo_vin_enabled",
-        "watermark_signature_text","watermark_signature_font")
-    fun exportForBackup(): Map<String,String> {
-        val out = mutableMapOf<String,String>()
-        for (k in backupKeys) {
-            if (!prefs.contains(k)) continue
-            when (val v = prefs.all[k]) {
-                is Boolean -> out[k] = "b:" + if (v) "1" else "0"
-                is Float -> out[k] = "d:$v"
-                is Int -> out[k] = "i:$v"
-                is String -> out[k] = "s:$v"
-            }
-        }
-        return out
-    }
+        "watermark_signature_text","watermark_signature_font","favorite_place_ids")
+    /** 导出含全部设置键的当前值（没改过的也写默认值）：导入到另一台时完整覆盖，不留旧值残留。
+     *  收藏地点（favorite_place_ids）一并进备份，换行分隔，与本机存储格式一致。 */
+    fun exportForBackup(): Map<String,String> = mapOf(
+        "auto_save_photo_enabled" to "b:" + if (autoSavePhoto) "1" else "0",
+        "manual_photo_vin_enabled" to "b:" + if (manualPhotoVIN) "1" else "0",
+        "recognize_any_code" to "b:" + if (recognizeAnyCode) "1" else "0",
+        "show_location_in_watermark" to "b:" + if (showLocationInWatermark) "1" else "0",
+        "scan_glass_transparency" to "d:$scanGlassTransparency",
+        "watermark_font_scale" to "d:$watermarkFontScale",
+        "photo_quality_preset" to "s:$photoQuality",
+        "flash_mode" to "s:$flashMode",
+        "watermark_font_size" to "s:$watermarkFontSize",
+        "watermark_color_key" to "s:$watermarkColor",
+        "watermark_custom_color_hex" to "s:" + (watermarkCustomColorHex ?: ""),
+        "custom_location_text" to "s:$customLocationText",
+        "watermark_signature_text" to "s:$signatureText",
+        "watermark_signature_font" to "s:$signatureFont",
+        "favorite_place_ids" to "s:" + favoritePlaces.joinToString("\n")
+    )
     fun applyFromBackup(values: Map<String,String>): Int {
         val e = prefs.edit(); var n = 0
         for ((k, raw) in values) {
@@ -241,9 +305,19 @@ class Settings(context: Context) {
             val body = raw.substring(2)
             when (raw[0]) {
                 'b' -> if (body == "0" || body == "1") { e.putBoolean(k, body == "1"); n++ }
-                'd' -> body.toFloatOrNull()?.let { if (it.isFinite()) { e.putFloat(k, it); n++ } }
+                'd' -> body.toFloatOrNull()?.let { if (it.isFinite()) {
+                    val clamped = when (k) {
+                        "scan_glass_transparency" -> it.coerceIn(0f, 1f)
+                        "watermark_font_scale" -> it.coerceIn(0.6f, 2.0f)
+                        else -> it
+                    }
+                    e.putFloat(k, clamped); n++ } }
                 'i' -> body.toIntOrNull()?.let { e.putInt(k, it); n++ }
-                's' -> { if (body.isEmpty()) e.remove(k) else e.putString(k, body); n++ }
+                's' -> {
+                    // 签名字体：iOS 标识直通，旧安卓字体族名映射成标识，未知值回退默认
+                    val value = if (k == "watermark_signature_font") SignatureFonts.normalize(body) else body
+                    if (value.isEmpty()) e.remove(k) else e.putString(k, value); n++
+                }
             }
         }
         e.apply(); return n
