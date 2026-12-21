@@ -1669,7 +1669,7 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                             }
                             if (signatureTextState.isNotBlank()) {
                                 TextButton(onClick = {
-                                    signatureTextState = ""; settings.signatureText = ""; sigInput = 
+                                    signatureTextState = ""; settings.signatureText = ""; sigInput = ""
                                     context.toast("签名已清除")
                                 }) { Text("清除签名") }
                             }
