@@ -93,15 +93,8 @@ object PhotoUtil {
         }
     }
 
-    /** 签名可选字体：显示名 to 安卓字体族名（中文字形多由系统字体回退，cursive/serif 在部分机型有区别） */
-    val signatureFonts = listOf(
-        "默认" to "sans-serif",
-        "宋体" to "serif",
-        "手写体" to "cursive",
-        "等宽" to "monospace",
-        "细体" to "sans-serif-light",
-        "窄体" to "sans-serif-condensed"
-    )
+    /** 签名可选字体：与 iOS 互通的标识 + 显示名（绘制时映射到安卓字体族，中文字形多由系统回退） */
+    val signatureFonts = SignatureFonts.options
 
     /** 水印：左下半透明黑底（alpha 0.45）+ 时间/方向/内容/位置，与 iOS 排版一致 */
     fun watermarked(image: Bitmap, content: String?, direction: String?, settings: Settings, locationText: String?): Bitmap {
@@ -159,7 +152,7 @@ object PhotoUtil {
         val sigPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color
             textSize = contentBase * 1.6f * textScale
-            typeface = try { Typeface.create(settings.signatureFont, Typeface.NORMAL) }
+            typeface = try { Typeface.create(SignatureFonts.familyOf(settings.signatureFont), Typeface.NORMAL) }
                 catch (e: Exception) { Typeface.DEFAULT }
         }
         if (modelText != null || sigText != null) {
@@ -196,8 +189,14 @@ object PhotoUtil {
         return result
     }
 
-    /** 保存到系统相册 Pictures/车架号识别，写 GPS EXIF（新鲜坐标）+ 诊断 UserComment */
-    fun saveToGallery(context: Context, bitmap: Bitmap, quality: String, location: Location?, diagnostic: String): Boolean {
+    /**
+     * 保存到系统相册 Pictures/车架号识别，写 GPS EXIF（新鲜坐标）+ 诊断 UserComment。
+     * 返回 1=已进系统相册，2=无相册写权限改存应用目录，0=失败。
+     * 安卓 10+ 走 MediaStore 分区存储；安卓 8/9 写公共 Pictures 目录（需 WRITE_EXTERNAL_STORAGE，
+     * 清单已声明 maxSdk 28 并在启动时申请），再通知媒体库扫描。
+     */
+    fun saveToGallery(context: Context, bitmap: Bitmap, quality: String, location: Location?, diagnostic: String): Int {
+        var pendingUri: android.net.Uri? = null
         return try {
             val (_, jpegQuality) = qualityParams(quality)
             val bytes = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, it) }.toByteArray()
@@ -217,23 +216,48 @@ object PhotoUtil {
                 }
                 exif.saveAttributes()
             } catch (e: Exception) { }
-            val name = "车架号识别_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.jpg"
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= 29) {
+            val data = tmp.readBytes(); tmp.delete()
+            val name = "车架号识别_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}_${System.currentTimeMillis() % 1000}.jpg"
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                     put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/车架号识别")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
-            }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-            context.contentResolver.openOutputStream(uri)?.use { it.write(tmp.readBytes()) } ?: return false
-            if (Build.VERSION.SDK_INT >= 29) {
+                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return 0
+                pendingUri = uri
+                context.contentResolver.openOutputStream(uri)?.use { it.write(data) } ?: run {
+                    context.contentResolver.delete(uri, null, null); return 0
+                }
                 values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 context.contentResolver.update(uri, values, null, null)
+                1
+            } else {
+                @Suppress("DEPRECATION")
+                val publicDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "车架号识别")
+                val target = try {
+                    if (!publicDir.exists()) publicDir.mkdirs()
+                    File(publicDir, name).also { it.writeBytes(data) }
+                } catch (e: Exception) { null }
+                if (target != null) {
+                    android.media.MediaScannerConnection.scanFile(context, arrayOf(target.absolutePath),
+                        arrayOf("image/jpeg"), null)
+                    1
+                } else {
+                    // 没给存储权限：退到应用专属目录，照片不丢，并明确告知位置
+                    val fallbackDir = File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "车架号识别")
+                    if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                    File(fallbackDir, name).writeBytes(data)
+                    2
+                }
             }
-            tmp.delete(); true
-        } catch (e: Exception) { false }
+        } catch (e: Exception) {
+            // 失败时清掉 MediaStore 里的 pending 占位，不留相册里的坏图
+            pendingUri?.let { try { context.contentResolver.delete(it, null, null) } catch (e2: Exception) { } }
+            0
+        }
     }
 }
 
@@ -245,6 +269,8 @@ class LocationHelper(private val context: Context) {
     var onUpdate: (() -> Unit)? = null
     private var bestAccuracy = Float.MAX_VALUE
     private var lastGeocodeAt = 0L
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var timeoutRunnable: Runnable? = null
     private val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -270,7 +296,7 @@ class LocationHelper(private val context: Context) {
                         val parts = listOf(name, road, city).filter { it.isNotEmpty() }.distinct()
                         currentAddress = parts.joinToString(" ").ifEmpty { addr.getAddressLine(0) }
                         currentArea = (city + (addr.subLocality ?: "")).ifEmpty { null }
-                        onUpdate?.invoke()
+                        mainHandler.post { onUpdate?.invoke() }
                     }
                 } catch (e: Exception) { }
             }.start()
@@ -283,14 +309,22 @@ class LocationHelper(private val context: Context) {
     @android.annotation.SuppressLint("MissingPermission")
     fun start() {
         try {
+            // 防重复挂：先摘旧监听和旧超时，再重新挂，start 调多少次都只有一份
+            timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            try { manager.removeUpdates(listener) } catch (e: Exception) { }
             for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
                 if (manager.isProviderEnabled(provider)) manager.requestLocationUpdates(provider, 1000L, 0f, listener)
             }
             // 30 秒超时停，避免 GPS 一直耗电
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ pause() }, 30_000)
+            val timeout = Runnable { pause() }
+            timeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, 30_000)
         } catch (e: Exception) { }
     }
-    fun pause() { try { manager.removeUpdates(listener) } catch (e: Exception) { } }
+    fun pause() {
+        timeoutRunnable?.let { mainHandler.removeCallbacks(it) }; timeoutRunnable = null
+        try { manager.removeUpdates(listener) } catch (e: Exception) { }
+    }
     fun refresh() { bestAccuracy = Float.MAX_VALUE; lastGeocodeAt = 0; start() }
     fun searchPlaces(query: String, callback: (List<Triple<String,String,Double>>) -> Unit) {
         Thread {
@@ -313,7 +347,7 @@ class LocationHelper(private val context: Context) {
                     out.add(Triple(name, line, dist))
                 }
             } catch (e: Exception) { }
-            callback(out)
+            mainHandler.post { callback(out) }
         }.start()
     }
 }
