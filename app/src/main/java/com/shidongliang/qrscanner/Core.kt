@@ -112,9 +112,13 @@ object Vin {
             }
         }
         val sorted = found.map { Match(it.key, it.value) }.sortedByDescending { it.score }.toMutableList()
-        val top = sorted.firstOrNull()
-        if (top != null && !isValidCheckDigit(top.vin)) {
-            corrected(top.vin)?.let { sorted.add(0, Match(it, 15)) }
+        // 前几名候选都试单字符纠正（5↔S/8↔B/2↔Z/6↔G，校验位通过才成立），
+        // 不只纠正第一名：第一名可能是背景杂字拼出的假候选，真号排在后面
+        if (sorted.none { isValidCheckDigit(it.vin) }) {
+            for (cand in sorted.take(5)) {
+                val fixed = corrected(cand.vin)
+                if (fixed != null) { sorted.add(0, Match(fixed, 15)); break }
+            }
         }
         return sorted
     }
