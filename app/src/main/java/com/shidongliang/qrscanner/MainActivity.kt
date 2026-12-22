@@ -9,7 +9,9 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.CaptureRequest
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -25,6 +27,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.Camera
@@ -116,6 +119,49 @@ class CameraHolder {
     @Volatile var viewWidth: Int = 0
     @Volatile var viewHeight: Int = 0
     @Volatile var bindGeneration: Int = 0
+    var selector: CameraSelector? = null
+    var lifecycleOwner: androidx.lifecycle.LifecycleOwner? = null
+    /** 扫描页诊断行：实际协商分辨率/镜头/AF 状态，Ws 截图即可定位模糊原因 */
+    var diag by mutableStateOf("相机诊断：等待绑定")
+    @Volatile var diagBase: String = ""
+    @Volatile var analysisSizeText: String = "-"
+    @Volatile var afText: String = "-"
+    fun refreshDiag() {
+        diag = if (diagBase.isEmpty()) "相机诊断：等待绑定"
+            else "$diagBase 分析$analysisSizeText AF:$afText"
+    }
+    /**
+     * 拍照用例不常驻：预览+分析+4032 拍照三用例同绑时，多数机型（尤其 LIMITED 硬件等级）
+     * 会把预览/分析流降级到低清，扫描界面整幅发糊。扫码时只绑预览+分析，
+     * 拍照瞬间才动态绑 ImageCapture，拍完立即解绑，预览恢复高清。
+     */
+    fun ensureImageCapture(): ImageCapture? {
+        imageCapture?.let { return it }
+        val prov = provider ?: return null
+        val owner = lifecycleOwner ?: return null
+        val sel = selector ?: return null
+        val capture = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setResolutionSelector(
+                androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        androidx.camera.core.resolutionselector.ResolutionStrategy(
+                            android.util.Size(4032, 3024),
+                            androidx.camera.core.resolutionselector.ResolutionStrategy
+                                .FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+                    .build())
+            .build()
+        return try {
+            prov.bindToLifecycle(owner, sel, capture)
+            imageCapture = capture
+            capture
+        } catch (e: Exception) { null }
+    }
+    fun releaseImageCapture() {
+        val capture = imageCapture ?: return
+        imageCapture = null
+        try { provider?.unbind(capture) } catch (e: Exception) { }
+    }
     fun setZoom(ratio: Float) {
         val z = ratio.coerceIn(minZoom, maxZoom)
         camera?.cameraControl?.setZoomRatio(z)
@@ -140,6 +186,8 @@ class CameraHolder {
             } else {
                 builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             }
+            builder.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
             control.captureRequestOptions = builder.build()
         } catch (e: Exception) { }
     }
@@ -452,13 +500,14 @@ fun ScanScreen(
      */
     fun capturePhoto(content: String?, manual: Boolean, recordId: String? = null,
                      onSettled: () -> Unit = {}, onFail: (String) -> Unit = {}) {
-        val capture = holder.imageCapture
+        val capture = holder.ensureImageCapture()
         if (capture == null) { onFail("相机没有启动"); onSettled(); return }
         if (capturing) { onFail("正在拍照，请稍候"); onSettled(); return }
         capturing = true
         var settled = false
         fun fail(reason: String) {
-            if (settled) return; settled = true; capturing = false; onFail(reason); onSettled()
+            if (settled) return; settled = true; capturing = false
+            holder.releaseImageCapture(); onFail(reason); onSettled()
         }
         // 看门狗：15 秒没回调按失败处理，恢复界面
         scope.launch { delay(15_000); fail("拍照超时") }
@@ -486,6 +535,7 @@ fun ScanScreen(
                             return@launch
                         }
                         withContext(Dispatchers.Main) {
+                            holder.releaseImageCapture()
                             if (settled) return@withContext
                             settled = true; capturing = false
                             when {
@@ -871,6 +921,11 @@ fun ScanScreen(
                 }
             }
             TextButton(onClick = onOpenHistory) { Text("历史记录", color = Color.White.copy(alpha = 0.85f)) }
+            // 诊断行：实际预览/分析分辨率、镜头、对焦状态，截图即可定位模糊原因
+            Surface(shape = RoundedCornerShape(8.dp), color = Color.Black.copy(alpha = 0.45f)) {
+                Text(holder.diag, color = Color.White.copy(alpha = 0.85f), fontSize = 10.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+            }
         }
     }
 
@@ -1212,10 +1267,12 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                 cameraState.value(false, "相机启动失败：${e.message ?: "未知错误"}")
                 return@addListener
             }
-            // 预览必须明确高分辨率：旧版 Preview 未指定，CameraX 常给 640x480/720p，
-            // 再 FILL_CENTER 拉满竖屏，整幅预览发糊（截图实证）。与分析流同为 4:3 1920x1440，
-            // 避免预览/分析画幅不一致裁切错位；不支持的机型自动回落最近分辨率。
-            val preview = Preview.Builder()
+            // 预览请求 2560x1920：FILL_CENTER 拉满竖长屏会放大画面，
+            // 1920x1440 裁切后实际只剩约 864px 宽再放大到屏宽，明显发糊；
+            // 请求更高分辨率（不支持的机型自动回落最近档），裁切后仍接近 1:1 显示。
+            // 拍照用例不常驻（见 CameraHolder.ensureImageCapture），扫码只绑预览+分析，
+            // 避免三用例组合把预览/分析降级低清。
+            val previewBuilder = Preview.Builder()
                 .setResolutionSelector(
                     androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
                         .setAspectRatioStrategy(
@@ -1223,24 +1280,43 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                                 .RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                         .setResolutionStrategy(
                             androidx.camera.core.resolutionselector.ResolutionStrategy(
-                                android.util.Size(1920, 1440),
+                                android.util.Size(2560, 1920),
                                 androidx.camera.core.resolutionselector.ResolutionStrategy
                                     .FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
                         .build())
-                .build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-            // 拍照分辨率采集端封顶 4032 宽（对齐 iOS）：不让传感器出 50MP 原图再缩放，省内存和时间
-            val imageCapture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY) // 最高质量模式会让三用例组合降级预览/分析分辨率
-                .setResolutionSelector(
-                    androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
-                        .setResolutionStrategy(
-                            androidx.camera.core.resolutionselector.ResolutionStrategy(
-                                android.util.Size(4032, 3024),
-                                androidx.camera.core.resolutionselector.ResolutionStrategy
-                                    .FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
-                        .build())
-                .build()
-            holder.imageCapture = imageCapture
+            // 读回实际 AF 状态/对焦距离进诊断行：糊是对焦问题还是分辨率问题，截图可判
+            var lastAfUpdate = 0L
+            try {
+                Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(session: CameraCaptureSession,
+                            request: CaptureRequest, result: CaptureResult) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastAfUpdate < 800) return
+                            lastAfUpdate = now
+                            val af = when (result.get(CaptureResult.CONTROL_AF_STATE)) {
+                                CaptureResult.CONTROL_AF_STATE_INACTIVE -> "未启动"
+                                CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN -> "对焦中"
+                                CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "已对焦"
+                                CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> "对不上焦"
+                                CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN -> "对焦中"
+                                CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> "已锁定"
+                                CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> "锁定失败"
+                                else -> "?"
+                            }
+                            val diopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
+                            val dist = if (diopters > 0.05f)
+                                String.format(Locale.US, " %.2fm", 1f / diopters) else ""
+                            val text = af + dist
+                            if (text != holder.afText) {
+                                holder.afText = text
+                                mainHandler.post { holder.refreshDiag() }
+                            }
+                        }
+                    })
+            } catch (e: Exception) { }
+            val preview = previewBuilder.build()
+                .also { it.setSurfaceProvider(previewView.surfaceProvider) }
             // 分析流用 4:3 高分辨率：旧 1280x720 在竖屏 FILL_CENTER 裁切后，
             // 取景框实际只剩约 500px 宽，钢印字太小。1920x1440 同框约 750px 宽；
             // 设备不支持时 CameraX 按 closest higher/lower 回落，不会绑不上。
@@ -1272,6 +1348,11 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                 if (busy || now - lastRun < 120) { proxy.close(); return@setAnalyzer }
                 lastRun = now; busy = true
                 val rotation = proxy.imageInfo.rotationDegrees
+                val sizeText = "${proxy.width}x${proxy.height}"
+                if (sizeText != holder.analysisSizeText) {
+                    holder.analysisSizeText = sizeText
+                    mainHandler.post { holder.refreshDiag() }
+                }
                 val mediaImage = proxy.image
                 if (mediaImage == null) { busy = false; proxy.close(); return@setAnalyzer }
                 // 条码直接吃相机帧（零拷贝），不再每帧整幅转 Bitmap
@@ -1393,27 +1474,43 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
             }
             try {
                 provider.unbindAll()
-                // 选主摄逻辑镜头：DEFAULT_BACK_CAMERA 在部分机型会落到超广角/微距，
-                // 近距离标签糊且畸变。按焦距评分（主摄约 4-8mm，超广角 <3.5、长焦 >8 扣分），
-                // 选不到合适时回落全部后置，不会绑不上。
+                // 选主摄：优先逻辑多摄（可切焦段、1x=主摄），其次大底+有连续 AF 的物理主摄。
+                // 旧逻辑只看焦距，物理长焦（焦距 6-9mm）也会得高分被选中，长焦最近对焦距离大，
+                // 近距离标签必糊；无 AF 的超广角/微距同理。现把逻辑多摄、连续 AF、
+                // 可对焦（最小对焦距离>0）、传感器面积都计入评分。
                 val selector = CameraSelector.Builder()
                     .requireLensFacing(CameraSelector.LENS_FACING_BACK)
                     .addCameraFilter { infos ->
                         val scored = infos.map { info ->
                             var score = 0
                             try {
-                                val focals = Camera2CameraInfo.from(info)
-                                    .getCameraCharacteristic(
-                                        CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                                val ch = Camera2CameraInfo.from(info)
+                                val caps = ch.getCameraCharacteristic(
+                                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                                if (caps?.contains(CameraCharacteristics
+                                        .REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true)
+                                    score += 50
+                                val focals = ch.getCameraCharacteristic(
+                                    CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                                 val f = focals?.minOrNull() ?: 0f
                                 score += when {
-                                    f in 3.5f..8.5f -> 10
-                                    f in 3.0f..3.5f -> 4
-                                    f > 8.5f -> -10
-                                    f > 0f -> -6
+                                    f in 3.5f..8.5f -> 20
+                                    f in 3.0f..3.5f -> 5
+                                    f > 8.5f -> -30
+                                    f > 0f -> -30
                                     else -> 0
                                 }
-                                if ((focals?.size ?: 0) > 1) score += 3 // 逻辑多摄可切换焦段
+                                val afModes = ch.getCameraCharacteristic(
+                                    CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                                if (afModes?.contains(CaptureRequest
+                                        .CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true) score += 15
+                                val minFocus = ch.getCameraCharacteristic(
+                                    CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                                if (minFocus > 0f) score += 10 else score -= 20 // 定焦镜头近摄必糊
+                                val sensor = ch.getCameraCharacteristic(
+                                    CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                                if (sensor != null)
+                                    score += minOf((sensor.width * sensor.height * 2).toInt(), 12)
                             } catch (e: Exception) { }
                             info to score
                         }
@@ -1421,11 +1518,14 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                         if (best != null && best.second > 0) listOf(best.first) else infos
                     }
                     .build()
+                holder.selector = selector
+                holder.lifecycleOwner = lifecycleOwner
                 val camera = provider.bindToLifecycle(lifecycleOwner, selector,
-                    preview, imageCapture, analysis)
+                    preview, analysis)
                 holder.camera = camera
-                // 绑定后明确 1x + 连续对焦，并对扫描框中心做一次 AF/AE 测光，
-                // 避免停在超广角倍率或对焦在玻璃反光/背景上整幅失焦
+                // 绑定后明确 1x + 连续对焦；不再做一次中心 AF/AE 测光——
+                // 测光点落在玻璃反光/背景时会把焦点锁到远处，autoCancel 后也未必恢复，
+                // 连续对焦自己找标签更稳。关视频防抖，避免防抖裁切放大画面。
                 try {
                     val zs = camera.cameraInfo.zoomState.value
                     val oneX = if (zs != null) 1f.coerceIn(zs.minZoomRatio, zs.maxZoomRatio) else 1f
@@ -1435,19 +1535,31 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                             CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                         .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE,
                             CaptureRequest.CONTROL_AE_MODE_ON)
+                        .setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                         .build()
                     Camera2CameraControl.from(camera.cameraControl).captureRequestOptions = opts
-                    previewView.post {
-                        if (previewView.width > 0 && previewView.height > 0) {
-                            val point = previewView.meteringPointFactory.createPoint(
-                                previewView.width * 0.5f, previewView.height * 0.47f)
-                            val action = FocusMeteringAction.Builder(point,
-                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-                                .setAutoCancelDuration(5, java.util.concurrent.TimeUnit.SECONDS)
-                                .build()
-                            camera.cameraControl.startFocusAndMetering(action)
-                        }
-                    }
+                } catch (e: Exception) { }
+                // 诊断行：实际协商的预览分辨率、镜头 id/焦距/逻辑多摄/变焦范围
+                try {
+                    val info2 = Camera2CameraInfo.from(camera.cameraInfo)
+                    val focals = info2.getCameraCharacteristic(
+                        CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    val caps = info2.getCameraCharacteristic(
+                        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    val logical = caps?.contains(CameraCharacteristics
+                        .REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true
+                    val previewSize = try {
+                        preview.resolutionInfo?.resolution?.let { "${it.width}x${it.height}" }
+                    } catch (e: Exception) { null } ?: "?"
+                    val zs2 = camera.cameraInfo.zoomState.value
+                    val zoomText = if (zs2 != null) String.format(Locale.US,
+                        "%.1f-%.1fx", zs2.minZoomRatio, zs2.maxZoomRatio) else "?"
+                    holder.diagBase = "相机 id=${info2.cameraId} 焦距" +
+                        (focals?.joinToString("/") { String.format(Locale.US, "%.1f", it) } ?: "?") +
+                        "mm" + (if (logical) " 逻辑多摄" else " 物理镜头") +
+                        " 预览$previewSize 变焦$zoomText"
+                    holder.refreshDiag()
                 } catch (e: Exception) { }
                 val zoomState = camera.cameraInfo.zoomState.value
                 if (zoomState != null) {
@@ -1471,7 +1583,8 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
         // 离开扫码页立即解绑相机并停分析线程，不在后台占相机耗电；代次+1 让在途回调失效
         holder.bindGeneration++
         try {
-            holder.provider?.unbind(holder.previewUseCase, holder.imageCapture, holder.analysis)
+            holder.releaseImageCapture()
+            holder.provider?.unbind(holder.previewUseCase, holder.analysis)
         } catch (e: Exception) { }
         holder.analyzerExecutor?.shutdown()
         holder.camera = null; holder.imageCapture = null; holder.previewView = null
@@ -1891,7 +2004,7 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                         }
                         "关于" -> {
                             Text("车架号识别", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                            Text("安卓版 1.2.1 正式版", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("安卓版 1.3.1 正式版", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.height(16.dp))
                             Text("功能", fontWeight = FontWeight.SemiBold)
                             for (line in listOf(
