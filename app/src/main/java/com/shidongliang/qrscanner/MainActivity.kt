@@ -12,6 +12,7 @@ import android.graphics.Matrix
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.CaptureRequest
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -1290,7 +1291,7 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                 Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
                     object : CameraCaptureSession.CaptureCallback() {
                         override fun onCaptureCompleted(session: CameraCaptureSession,
-                            request: CaptureRequest, result: CaptureResult) {
+                            request: CaptureRequest, result: TotalCaptureResult) {
                             val now = System.currentTimeMillis()
                             if (now - lastAfUpdate < 800) return
                             lastAfUpdate = now
