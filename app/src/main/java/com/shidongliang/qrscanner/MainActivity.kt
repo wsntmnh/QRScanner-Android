@@ -378,6 +378,11 @@ fun ScanScreen(
     var maxZoomState by remember { mutableFloatStateOf(1f) }
     var lastConfirmedId by remember { mutableStateOf<String?>(null) }
     var lastConfirmedDirection by remember { mutableStateOf<String?>(null) }
+    // 复制连扫去重：刚自动保存的车架号还留在框内时静默忽略，不刷屏提示/重复复制
+    var lastCopySavedContent by remember { mutableStateOf<String?>(null) }
+    var lastCopySavedAt by remember { mutableLongStateOf(0L) }
+    var lastCopyDuplicateToastContent by remember { mutableStateOf<String?>(null) }
+    var lastCopyDuplicateToastAt by remember { mutableLongStateOf(0L) }
     var showVinConfirm by remember { mutableStateOf<String?>(null) }
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
 
@@ -437,14 +442,14 @@ fun ScanScreen(
      * 调用方据此清待确认状态或弹出方向选择，绝不把界面锁死在暂停状态。
      */
     fun capturePhoto(content: String?, manual: Boolean, recordId: String? = null,
-                     onFail: (String) -> Unit = {}) {
+                     onSettled: () -> Unit = {}, onFail: (String) -> Unit = {}) {
         val capture = holder.imageCapture
-        if (capture == null) { onFail("相机没有启动"); return }
-        if (capturing) { onFail("正在拍照，请稍候"); return }
+        if (capture == null) { onFail("相机没有启动"); onSettled(); return }
+        if (capturing) { onFail("正在拍照，请稍候"); onSettled(); return }
         capturing = true
         var settled = false
         fun fail(reason: String) {
-            if (settled) return; settled = true; capturing = false; onFail(reason)
+            if (settled) return; settled = true; capturing = false; onFail(reason); onSettled()
         }
         // 看门狗：15 秒没回调按失败处理，恢复界面
         scope.launch { delay(15_000); fail("拍照超时") }
@@ -488,6 +493,7 @@ fun ScanScreen(
                                 }
                                 else -> { /* 已取消的记录的迟到照片，丢弃不复活 */ }
                             }
+                            onSettled()
                         }
                     }
                 }
@@ -509,13 +515,35 @@ fun ScanScreen(
         context.vibrateSuccess()
         try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (e: Exception) { }
         if (source == "相机") { scanFlash = true; scope.launch { delay(700); scanFlash = false } }
+        // 记录先以无方向形态入账（与方向框「跳过，不记录方向」同一形态）
         val recordId = onAddRecord(result, source, symbology, null)
-        // 开关开时剪贴板只放车架号本身（条码带多余文本也只复制 VIN），并提示已复制；记录照常保存
+        // 复制开关开：剪贴板只放车架号本身（条码带多余文本也只复制 VIN），记录自动保存不记方向，
+        // 不弹方向选择/照片预览，短暂提示后解锁直接连扫下一辆。
+        // 自动拍照开着时照片照常拍、水印后直接存相册（走 lastConfirmed 直存路径，方向为空）；
+        // 拍照结束/失败即解锁，失败不回退到方向框。自动拍照关时不拍照。
         if (settings.scanCopyOnly) {
             val vin = Vin.vinInText(result) ?: result
             context.copyText(vin)
             context.toast("已复制车架号：$vin")
-        } else context.copyText(result)
+            successText = result
+            scanningPaused = true
+            lastCopySavedContent = result; lastCopySavedAt = System.currentTimeMillis()
+            lastConfirmedId = recordId; lastConfirmedDirection = null
+            if (source == "相机" && settings.autoSavePhoto) {
+                capturePhoto(result, manual = false, recordId = recordId,
+                    onSettled = { scanningPaused = false },
+                    onFail = { reason -> context.toast("$reason，记录已保存、车架号已复制") })
+                scope.launch { delay(1500); if (successText == result) successText = null }
+            } else {
+                scope.launch {
+                    delay(1200)
+                    if (successText == result) successText = null
+                    scanningPaused = false
+                }
+            }
+            return
+        }
+        context.copyText(result)
         successText = result
         if (source == "相册") {
             scope.launch { delay(1500); successText = null; scanningPaused = false }
@@ -544,7 +572,7 @@ fun ScanScreen(
 
     var lastIncompleteToastAt by remember { mutableLongStateOf(0L) }
     fun handleScanResult(result: String, symbology: String, source: String = "相机") {
-        if (pendingRecordId != null || showDirectionPicker || previewPhoto != null) {
+        if (pendingRecordId != null || showDirectionPicker || previewPhoto != null || capturing) {
             if (source == "相册") context.toast("正在处理上一条，请先完成确认")
             return
         }
@@ -573,14 +601,22 @@ fun ScanScreen(
                 scanningPaused = false; return
             }
         }
-        // 扫描后复制车架号：识别成功（校验/两帧确认/条码优先规则不变）先复制车架号到剪贴板，
-        // 然后照常走方向选择/入库/拍照；重复扫同一车架号也复制（下面的重复拦截同样会复制）。
-        if (settings.scanCopyOnly) context.copyText(Vin.vinInText(normalized) ?: normalized)
+        // 重复扫去重沿用（5 秒内同一内容不重复入账），两种模式都不弹方向框；
+        // 复制开关开时刚连扫保存的车架号还留在框内则静默忽略（已复制过），不刷屏提示。
         if (source == "相机" && records.any { it.content == normalized && System.currentTimeMillis() - it.timestamp < 5000 }) {
-            context.copyText(normalized); context.toast("刚记录过，未重复添加（已复制到剪贴板）"); return
+            if (settings.scanCopyOnly) {
+                val now = System.currentTimeMillis()
+                val silent = (normalized == lastCopySavedContent && now - lastCopySavedAt < 5000) ||
+                    (normalized == lastCopyDuplicateToastContent && now - lastCopyDuplicateToastAt < 3000)
+                if (silent) return
+                lastCopyDuplicateToastContent = normalized; lastCopyDuplicateToastAt = now
+            }
+            context.copyText(if (settings.scanCopyOnly) Vin.vinInText(normalized) ?: normalized else normalized)
+            context.toast("刚记录过，未重复添加（已复制到剪贴板）"); return
         }
         if (source == "相册" && records.any { it.content == normalized && System.currentTimeMillis() - it.timestamp < 300_000 }) {
-            context.copyText(normalized); context.toast("该内容 5 分钟内已记过，未重复记录（已复制到剪贴板）"); return
+            context.copyText(if (settings.scanCopyOnly) Vin.vinInText(normalized) ?: normalized else normalized)
+            context.toast("该内容 5 分钟内已记过，未重复记录（已复制到剪贴板）"); return
         }
         finishScan(normalized, symbology, source)
     }
@@ -588,7 +624,7 @@ fun ScanScreen(
     // 相册识别
     val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        if (pendingRecordId != null || showDirectionPicker || previewPhoto != null) {
+        if (pendingRecordId != null || showDirectionPicker || previewPhoto != null || capturing) {
             context.toast("正在处理上一条，请先完成确认"); return@rememberLauncherForActivityResult
         }
         scope.launch(Dispatchers.Default) {
@@ -693,7 +729,7 @@ fun ScanScreen(
                 modifier = Modifier.clickable {
                     scanCopyOnly = !scanCopyOnly
                     settings.scanCopyOnly = scanCopyOnly
-                    context.toast(if (scanCopyOnly) "扫描后复制车架号：开" else "扫描后复制车架号：关")
+                    context.toast(if (scanCopyOnly) "复制连扫：开（不选方向）" else "复制连扫：关")
                 }) {
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.ContentCopy, "扫描后复制车架号",
@@ -799,7 +835,7 @@ fun ScanScreen(
                 }
                 Surface(shape = CircleShape, color = Color.White,
                     modifier = Modifier.size(72.dp).clickable {
-                        if (pendingRecordId != null || showDirectionPicker || previewPhoto != null) {
+                        if (pendingRecordId != null || showDirectionPicker || previewPhoto != null || capturing) {
                             context.toast("正在处理上一条，请先完成确认")
                         } else {
                             scanningPaused = true
@@ -1543,7 +1579,7 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text("扫描后复制车架号", fontWeight = FontWeight.SemiBold)
-                                    Text("识别成功自动复制车架号到剪贴板，记录照常保存",
+                                    Text("开：识别成功复制车架号、自动保存记录（不记方向），不弹方向选择，直接连扫下一辆；自动拍照开着时照片直接存相册不弹预览",
                                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Switch(copyOnly, { copyOnly = it; settings.scanCopyOnly = it })
@@ -1745,7 +1781,7 @@ fun SettingsScreen(settings: Settings, recordCount: Int, onBack: () -> Unit, onO
                         }
                         "关于" -> {
                             Text("车架号识别", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                            Text("安卓版 1.2.0 正式版", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("安卓版 1.2.1 正式版", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.height(16.dp))
                             Text("功能", fontWeight = FontWeight.SemiBold)
                             for (line in listOf(
