@@ -1381,10 +1381,11 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
             var pendingSince = 0L
             val executor = Executors.newSingleThreadExecutor()
             holder.analyzerExecutor = executor
-            val analyzer = ImageAnalysis.Analyzer { proxy ->
+            val analyzer = object : ImageAnalysis.Analyzer {
+                override fun analyze(proxy: ImageProxy) {
                 val now = System.currentTimeMillis()
-                if (pausedState.value) { pendingVin = null; pendingCount = 0; pendingSince = 0L; proxy.close(); return@setAnalyzer }
-                if (busy || now - lastRun < 120) { proxy.close(); return@setAnalyzer }
+                if (pausedState.value) { pendingVin = null; pendingCount = 0; pendingSince = 0L; proxy.close(); return }
+                if (busy || now - lastRun < 120) { proxy.close(); return }
                 lastRun = now; busy = true
                 val rotation = proxy.imageInfo.rotationDegrees
                 val sizeText = "${proxy.width}x${proxy.height}"
@@ -1393,7 +1394,7 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                     mainHandler.post { holder.refreshDiag() }
                 }
                 val mediaImage = proxy.image
-                if (mediaImage == null) { busy = false; proxy.close(); return@setAnalyzer }
+                if (mediaImage == null) { busy = false; proxy.close(); return }
                 // 条码直接吃相机帧（零拷贝），不再每帧整幅转 Bitmap
                 val input = InputImage.fromMediaImage(mediaImage, rotation)
                 // 取景框映射校准：预览是 FILL_CENTER 裁切显示，框在屏幕上的位置
@@ -1510,6 +1511,7 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                         }
                     }
                     .addOnFailureListener { busy = false; proxy.close() }
+                }
             }
             analysis.setAnalyzer(executor, analyzer)
             try {
