@@ -190,7 +190,14 @@ fun isOneDimensional(format: Int) = format !in listOf(Barcode.FORMAT_QR_CODE, Ba
 object MlKit {
     val barcodeScanner by lazy {
         BarcodeScanning.getClient(
-            BarcodeScannerOptions.Builder().enableAllPotentialBarcodes().build())
+            BarcodeScannerOptions.Builder()
+                // 只扫车辆标签/常用码制：全码制会拖慢每帧并增加误检；enableAllPotentialBarcodes 保留小码/远码召回
+                .setBarcodeFormats(Barcode.FORMAT_CODE_128, Barcode.FORMAT_CODE_39,
+                    Barcode.FORMAT_CODE_93, Barcode.FORMAT_QR_CODE, Barcode.FORMAT_DATA_MATRIX,
+                    Barcode.FORMAT_PDF417, Barcode.FORMAT_AZTEC, Barcode.FORMAT_EAN_13,
+                    Barcode.FORMAT_EAN_8, Barcode.FORMAT_UPC_A, Barcode.FORMAT_UPC_E,
+                    Barcode.FORMAT_ITF, Barcode.FORMAT_CODABAR)
+                .enableAllPotentialBarcodes().build())
     }
     val textRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 }
@@ -983,47 +990,30 @@ fun imageProxyToBitmap(image: ImageProxy): Bitmap? = try {
  * 直接拼 buffer 会让画面错位/花屏，钢印 OCR 在这些机型上永远认不出。
  */
 fun yuvProxyToBitmap(image: ImageProxy): Bitmap? {
+    // OCR 只需要亮度：直接用 Y 平面生成灰度图，跳过 NV21->JPEG90->解码，
+    // 避免 JPEG 压缩糊掉钢印细笔画，也更快。仍严格按 rowStride/pixelStride 搬运防花屏。
     val width = image.width; val height = image.height
-    val nv21 = ByteArray(width * height * 3 / 2)
-    // Y 平面
     val yPlane = image.planes[0]
     val yBuffer = yPlane.buffer.duplicate()
-    if (yPlane.rowStride == width && yPlane.pixelStride == 1) {
-        yBuffer.get(nv21, 0, width * height)
-    } else {
-        val row = ByteArray(yPlane.rowStride)
-        for (y in 0 until height) {
-            yBuffer.position(y * yPlane.rowStride)
-            val len = minOf(yPlane.rowStride, yBuffer.remaining())
-            yBuffer.get(row, 0, len)
-            if (yPlane.pixelStride == 1) {
-                System.arraycopy(row, 0, nv21, y * width, width)
-            } else {
-                for (x in 0 until width) nv21[y * width + x] = row[x * yPlane.pixelStride]
+    val pixels = IntArray(width * height)
+    val row = ByteArray(yPlane.rowStride)
+    for (y in 0 until height) {
+        yBuffer.position(y * yPlane.rowStride)
+        yBuffer.get(row, 0, minOf(yPlane.rowStride, yBuffer.remaining()))
+        val base = y * width
+        if (yPlane.pixelStride == 1) {
+            for (x in 0 until width) {
+                val g = row[x].toInt() and 0xFF
+                pixels[base + x] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+            }
+        } else {
+            for (x in 0 until width) {
+                val g = row[x * yPlane.pixelStride].toInt() and 0xFF
+                pixels[base + x] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
             }
         }
     }
-    // UV 平面 -> NV21 的 VU 交织
-    val uPlane = image.planes[1]; val vPlane = image.planes[2]
-    val chromaWidth = width / 2; val chromaHeight = height / 2
-    val uBuffer = uPlane.buffer.duplicate(); val vBuffer = vPlane.buffer.duplicate()
-    val uRow = ByteArray(uPlane.rowStride); val vRow = ByteArray(vPlane.rowStride)
-    var out = width * height
-    for (y in 0 until chromaHeight) {
-        uBuffer.position(y * uPlane.rowStride)
-        uBuffer.get(uRow, 0, minOf(uPlane.rowStride, uBuffer.remaining()))
-        vBuffer.position(y * vPlane.rowStride)
-        vBuffer.get(vRow, 0, minOf(vPlane.rowStride, vBuffer.remaining()))
-        for (x in 0 until chromaWidth) {
-            nv21[out++] = vRow[x * vPlane.pixelStride]
-            nv21[out++] = uRow[x * uPlane.pixelStride]
-        }
-    }
-    val yuv = android.graphics.YuvImage(nv21, android.graphics.ImageFormat.NV21, width, height, null)
-    val bytesOut = java.io.ByteArrayOutputStream()
-    yuv.compressToJpeg(android.graphics.Rect(0, 0, width, height), 90, bytesOut)
-    val bytes = bytesOut.toByteArray()
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
 }
 
 fun scaleBitmap(bitmap: Bitmap, maxDimension: Int): Bitmap {
@@ -1101,6 +1091,7 @@ fun bestVinInText(text: com.google.mlkit.vision.text.Text): Vin.Match? {
         for (element in line.elements) consider(element.text)
     }
     consider(joined.toString())
+    consider(text.text)
     return best
 }
 
@@ -1230,22 +1221,35 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                         .build())
                 .build()
             holder.imageCapture = imageCapture
-            // 分析分辨率明确给 1280x720：默认常只有 640x480，钢印小字/远条码认不出
+            // 分析流用 4:3 高分辨率：旧 1280x720 在竖屏 FILL_CENTER 裁切后，
+            // 取景框实际只剩约 500px 宽，钢印字太小。1920x1440 同框约 750px 宽；
+            // 设备不支持时 CameraX 按 closest higher/lower 回落，不会绑不上。
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setTargetResolution(android.util.Size(1280, 720))
+                .setResolutionSelector(
+                    androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(
+                            androidx.camera.core.resolutionselector.AspectRatioStrategy
+                                .RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(
+                            androidx.camera.core.resolutionselector.ResolutionStrategy(
+                                android.util.Size(1920, 1440),
+                                androidx.camera.core.resolutionselector.ResolutionStrategy
+                                    .FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                        .build())
                 .build()
             holder.analysis = analysis; holder.previewUseCase = preview; holder.provider = provider
             var busy = false
             var lastRun = 0L
             var pendingVin: String? = null
             var pendingCount = 0
+            var pendingSince = 0L
             val executor = Executors.newSingleThreadExecutor()
             holder.analyzerExecutor = executor
             analysis.setAnalyzer(executor) { proxy ->
                 val now = System.currentTimeMillis()
-                if (pausedState.value) { pendingVin = null; pendingCount = 0; proxy.close(); return@setAnalyzer }
-                if (busy || now - lastRun < 300) { proxy.close(); return@setAnalyzer }
+                if (pausedState.value) { pendingVin = null; pendingCount = 0; pendingSince = 0L; proxy.close(); return@setAnalyzer }
+                if (busy || now - lastRun < 120) { proxy.close(); return@setAnalyzer }
                 lastRun = now; busy = true
                 val rotation = proxy.imageInfo.rotationDegrees
                 val mediaImage = proxy.image
@@ -1270,7 +1274,13 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                 fun inFrame(barcode: Barcode): Boolean {
                     val box = barcode.boundingBox ?: return true
                     val cx = box.exactCenterX(); val cy = box.exactCenterY()
-                    return cx in frameRect.left..frameRect.right && cy in frameRect.top..frameRect.bottom
+                    // 框边缘放宽 15%：映射/裁切有偏差时中心刚出框的码不误杀
+                    val mx = frameRect.width() * 0.15f; val my = frameRect.height() * 0.15f
+                    if (cx in (frameRect.left - mx)..(frameRect.right + mx) &&
+                        cy in (frameRect.top - my)..(frameRect.bottom + my)) return true
+                    // 校验位正确的 L 车架号条码无论在画面哪里都接受，避免取景框过滤误杀
+                    val vin = barcode.rawValue?.let { Vin.vinInText(it) }
+                    return vin != null && Vin.isValidLStartVin(vin)
                 }
                 MlKit.barcodeScanner.process(input)
                     .addOnSuccessListener { barcodes ->
@@ -1286,7 +1296,7 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                                 .thenByDescending { (it.boundingBox?.width() ?: 0) * (it.boundingBox?.height() ?: 0) })
                             .firstOrNull()
                         if (best != null) {
-                            pendingVin = null; pendingCount = 0 // 条码优先
+                            pendingVin = null; pendingCount = 0; pendingSince = 0L // 条码优先
                             busy = false; proxy.close()
                             mainHandler.post { barcodeCallback.value(best.rawValue!!, best.format) }
                         } else {
@@ -1295,37 +1305,64 @@ fun CameraPreview(holder: CameraHolder, settings: Settings, paused: Boolean,
                             proxy.close()
                             if (bitmap == null) { busy = false; return@addOnSuccessListener }
                             val rotated = rotateBitmap(bitmap, rotation.toFloat())
-                            val cropX = frameRect.left.toInt().coerceIn(0, rotated.width - 1)
-                            val cropY = frameRect.top.toInt().coerceIn(0, rotated.height - 1)
-                            val cropW = (frameRect.width().toInt()).coerceIn(1, rotated.width - cropX)
-                            val cropH = (frameRect.height().toInt()).coerceIn(1, rotated.height - cropY)
-                            val frame = Bitmap.createBitmap(rotated, cropX, cropY, cropW, cropH)
+                            // 裁框四周留边：VIN 贴框边时不切掉首尾字符
+                            val marginX = frameRect.width() * 0.04f
+                            val marginY = frameRect.height() * 0.08f
+                            val cropX = (frameRect.left - marginX).toInt().coerceIn(0, rotated.width - 1)
+                            val cropY = (frameRect.top - marginY).toInt().coerceIn(0, rotated.height - 1)
+                            val cropW = (frameRect.width() + marginX * 2).toInt().coerceIn(1, rotated.width - cropX)
+                            val cropH = (frameRect.height() + marginY * 2).toInt().coerceIn(1, rotated.height - cropY)
+                            val cropped = Bitmap.createBitmap(rotated, cropX, cropY, cropW, cropH)
+                            // 放大到约 1600px 宽喂 OCR：ML Kit 对小字召回明显更好（上限 2.5 倍防糊/慢）
+                            val frame = if (cropped.width < 1600) {
+                                val scale = minOf(1600f / cropped.width, 2.5f)
+                                Bitmap.createScaledBitmap(cropped,
+                                    (cropped.width * scale).toInt(), (cropped.height * scale).toInt(), true)
+                            } else cropped
                             var bestMatch: Vin.Match? = null
-                            val rotations = listOf(0f, 90f, 270f)
+                            // 先原图横向、再增强图横向（钢印低对比靠它）；仍无候选才试竖向，
+                            // 不再每帧无条件跑 3 个方向拖慢连扫、让两帧确认更难凑齐
+                            val steps = mutableListOf<Pair<Bitmap, Float>>(frame to 0f)
+                            var boosted: Bitmap? = null
                             fun next(i: Int) {
-                                if (i >= rotations.size) {
+                                if (i >= steps.size) {
                                     busy = false
                                     val match = bestMatch
                                     mainHandler.post {
-                                        if (match == null) { pendingVin = null; pendingCount = 0 }
-                                        else {
-                                            // 两帧确认（与 iOS 一致：单帧校验位对也可能是两位误读抵消）
-                                            if (pendingVin == match.vin) pendingCount++ else { pendingVin = match.vin; pendingCount = 1 }
+                                        // 只认校验位正确的候选；单帧无结果不清待确认，
+                                        // 2.5 秒内再认到同一号即确认（防误读底线不变）
+                                        if (match != null && Vin.isValidCheckDigit(match.vin)) {
+                                            val t = System.currentTimeMillis()
+                                            if (pendingVin == match.vin && t - pendingSince <= 2500) pendingCount++
+                                            else { pendingVin = match.vin; pendingCount = 1; pendingSince = t }
                                             if (pendingCount >= 2) {
-                                                pendingVin = null; pendingCount = 0
+                                                pendingVin = null; pendingCount = 0; pendingSince = 0L
                                                 vinCallback.value(match.vin)
                                             }
+                                        } else if (System.currentTimeMillis() - pendingSince > 2500) {
+                                            pendingVin = null; pendingCount = 0; pendingSince = 0L
                                         }
                                     }
                                     return
                                 }
-                                val img = InputImage.fromBitmap(rotateBitmap(frame, rotations[i]), 0)
+                                val (bmp, deg) = steps[i]
+                                val img = InputImage.fromBitmap(rotateBitmap(bmp, deg), 0)
                                 MlKit.textRecognizer.process(img)
                                     .addOnSuccessListener { text ->
                                         bestVinInText(text)?.let {
                                             if (bestMatch == null || it.score > bestMatch!!.score) bestMatch = it
                                         }
-                                        if (bestMatch != null && bestMatch!!.score >= 16) next(rotations.size) else next(i + 1)
+                                        when {
+                                            bestMatch != null && bestMatch!!.score >= 16 -> next(steps.size)
+                                            i == 0 -> {
+                                                if (boosted == null) boosted = boostedBitmap(frame)
+                                                steps.add(boosted!! to 0f); next(i + 1)
+                                            }
+                                            i == 1 && bestMatch == null -> {
+                                                steps.add(frame to 90f); steps.add(frame to 270f); next(i + 1)
+                                            }
+                                            else -> next(i + 1)
+                                        }
                                     }
                                     .addOnFailureListener { next(i + 1) }
                             }
